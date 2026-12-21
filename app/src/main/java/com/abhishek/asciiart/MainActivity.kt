@@ -67,6 +67,7 @@ fun AsciiAppScreen() {
     var videoUri by remember { mutableStateOf<Uri?>(null) }
     var videoFile by remember { mutableStateOf<File?>(null) }
     var progress by remember { mutableFloatStateOf(0f) }
+    var drawIn by remember { mutableStateOf(false) }
 
     // null = normal symbols
     fun words(): String? = if (useText) customText.replace("\n", " ").trim().ifEmpty { null }?.plus(" ") else null
@@ -90,7 +91,7 @@ fun AsciiAppScreen() {
             videoFile = null
             try {
                 videoFile = withContext(Dispatchers.Default) {
-                    convertVideo(context, uri, cols.toInt(), useColor, words()) { progress = it }
+                    convertVideo(context, uri, cols.toInt(), useColor, words(), drawIn) { progress = it }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -231,6 +232,15 @@ fun AsciiAppScreen() {
             )
         }
 
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Video Draw-in Effect", color = Color.White)
+            Switch(checked = drawIn, onCheckedChange = { drawIn = it })
+        }
+
         Spacer(Modifier.height(16.dp))
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -347,7 +357,7 @@ private fun loadBitmap(context: android.content.Context, uri: Uri): Bitmap? = tr
 // Converts up to 30 seconds of video into an ASCII MP4, keeping the sound
 private suspend fun convertVideo(
     context: android.content.Context, uri: Uri, cols: Int,
-    useColor: Boolean, text: String?, onProgress: (Float) -> Unit
+    useColor: Boolean, text: String?, drawIn: Boolean, onProgress: (Float) -> Unit
 ): File {
     val fps = 15
     val retriever = MediaMetadataRetriever()
@@ -414,7 +424,7 @@ private suspend fun convertVideo(
                         encoder.queueInputBuffer(input, 0, 0, timeUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                     } else {
                         val src = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST) ?: first
-                        drawAscii(canvas, src, cols, rows, useColor, text, next.toFloat() / introFrames)
+                        drawAscii(canvas, src, cols, rows, useColor, text, if (drawIn) next.toFloat() / introFrames else 1f)
                         if (src !== first) src.recycle()
                         frame.getPixels(pixels, 0, w, 0, 0, w, h)
                         fillYuv(encoder.getInputImage(input)!!, pixels, w, h)
