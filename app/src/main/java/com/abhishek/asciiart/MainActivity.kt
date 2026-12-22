@@ -297,6 +297,21 @@ fun AsciiAppScreen() {
         Spacer(Modifier.height(10.dp))
 
         Button(
+            enabled = !isProcessing,
+            onClick = {
+                val bouquet = makeBouquet(Random.nextInt())
+                videoUri = null
+                sourceBitmap = bouquet
+                makePhoto(bouquet)
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("New Bouquet")
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        Button(
             enabled = (asciiBitmap != null || videoFile != null) && !isProcessing,
             onClick = {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
@@ -368,6 +383,112 @@ private fun convertToAsciiBitmap(source: Bitmap, cols: Int, useColor: Boolean, t
     val output = Bitmap.createBitmap(cols * CHAR_W, rows * CHAR_H, Bitmap.Config.ARGB_8888)
     drawAscii(Canvas(output), source, cols, rows, useColor, text)
     return output
+}
+
+// Paints a random bouquet; the same seed always gives the same one
+private fun makeBouquet(seed: Int): Bitmap {
+    val random = Random(seed)
+    val bitmap = Bitmap.createBitmap(900, 1200, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    canvas.drawColor(android.graphics.Color.BLACK)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    fun hsv(h: Float, s: Float, v: Float) =
+        android.graphics.Color.HSVToColor(floatArrayOf((h + 360f) % 360f, s, v))
+
+    // One main colour family per bouquet
+    val hue = random.nextInt(360).toFloat()
+
+    fun petal(x: Float, y: Float, angle: Float, length: Float, width: Float, color: Int) {
+        canvas.save()
+        canvas.rotate(angle, x, y)
+        val path = Path().apply {
+            moveTo(x, y)
+            cubicTo(x + length * 0.25f, y - width, x + length * 0.7f, y - width * 0.7f, x + length, y)
+            cubicTo(x + length * 0.7f, y + width * 0.7f, x + length * 0.25f, y + width, x, y)
+        }
+        paint.style = Paint.Style.FILL
+        paint.color = color
+        canvas.drawPath(path, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 5f
+        paint.color = android.graphics.Color.argb(150, 255, 235, 240)
+        canvas.drawPath(path, paint)
+        paint.style = Paint.Style.FILL
+        canvas.restore()
+    }
+
+    fun lily(x: Float, y: Float, size: Float) {
+        val turn = random.nextFloat() * 60f
+        val color = hsv(hue + random.nextInt(-12, 13), 0.7f, 0.9f)
+        for (i in 0 until 6) petal(x, y, turn + i * 60f, size, size * 0.35f, color)
+        for (i in 0 until 6) petal(x, y, turn + i * 60f, size * 0.5f, size * 0.1f, hsv(hue, 0.25f, 1f))
+        for (i in 0 until 5) {
+            val a = Math.toRadians((turn + i * 72f + 20f).toDouble())
+            val ex = x + (kotlin.math.cos(a) * size * 0.55f).toFloat()
+            val ey = y + (kotlin.math.sin(a) * size * 0.55f).toFloat()
+            paint.color = android.graphics.Color.rgb(215, 230, 150)
+            paint.strokeWidth = 6f
+            canvas.drawLine(x, y, ex, ey, paint)
+            paint.color = android.graphics.Color.rgb(230, 120, 30)
+            canvas.drawCircle(ex, ey, size * 0.07f, paint)
+        }
+    }
+
+    fun rose(x: Float, y: Float, size: Float) {
+        val roseHue = if (random.nextBoolean()) hue + 25f else 40f
+        for (ring in 0 until 5) {
+            val radius = size * (1f - ring * 0.18f)
+            val color = hsv(roseHue, 0.45f, 0.6f + ring * 0.08f)
+            val turn = random.nextFloat() * 90f
+            for (i in 0 until 5) petal(x, y, turn + i * 72f, radius, radius * 0.6f, color)
+        }
+    }
+
+    // Leaves behind the flowers
+    for (i in 0 until 22) {
+        petal(450f, 520f, i * 360f / 22 + random.nextInt(10), 300f + random.nextInt(80), 60f,
+            hsv(110f + random.nextInt(30), 0.6f, 0.35f + random.nextFloat() * 0.2f))
+    }
+
+    // Flowers in a round dome
+    fun flower(x: Float, y: Float) {
+        if (random.nextFloat() < 0.55f) lily(x, y, 110f + random.nextInt(40))
+        else rose(x, y, 75f + random.nextInt(30))
+    }
+    for (i in 0 until 26) {
+        val a = random.nextFloat() * 2 * Math.PI.toFloat()
+        val d = kotlin.math.sqrt(random.nextFloat())
+        flower(450f + kotlin.math.cos(a) * d * 270f, 430f + kotlin.math.sin(a) * d * 230f)
+    }
+
+    // Wrapping paper
+    val paper = hsv(hue, 0.3f, 0.75f)
+    fun shape(vararg p: Float, color: Int) {
+        val path = Path()
+        path.moveTo(p[0], p[1])
+        for (i in 2 until p.size step 2) path.lineTo(p[i], p[i + 1])
+        path.close()
+        paint.color = color
+        canvas.drawPath(path, paint)
+    }
+    shape(100f, 520f, 450f, 680f, 800f, 520f, 500f, 1040f, 400f, 1040f, color = paper)
+    shape(100f, 520f, 450f, 680f, 430f, 1040f, 400f, 1040f, color = hsv(hue, 0.35f, 0.62f))
+    shape(400f, 1040f, 500f, 1040f, 570f, 1160f, 330f, 1160f, color = paper)
+
+    // Ribbon
+    val ribbon = android.graphics.Color.rgb(245, 235, 225)
+    petal(450f, 1040f, 160f, 150f, 45f, ribbon)
+    petal(450f, 1040f, 20f, 150f, 45f, ribbon)
+    petal(450f, 1040f, 70f, 140f, 18f, ribbon)
+    petal(450f, 1040f, 110f, 140f, 18f, ribbon)
+
+    // A butterfly, somewhere near the top
+    val bx = if (random.nextBoolean()) 130f else 770f
+    val by = 120f + random.nextInt(120)
+    val blue = android.graphics.Color.rgb(40, 150, 255)
+    for (angle in listOf(-35f, -145f)) petal(bx, by, angle, 110f, 50f, blue)
+    for (angle in listOf(35f, 145f)) petal(bx, by, angle, 75f, 35f, blue)
+    return bitmap
 }
 
 // Loads a smaller copy so big photos don't crash the app
