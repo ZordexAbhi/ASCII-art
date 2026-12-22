@@ -68,35 +68,45 @@ fun AsciiAppScreen() {
     var videoFile by remember { mutableStateOf<File?>(null) }
     var progress by remember { mutableFloatStateOf(0f) }
     var drawIn by remember { mutableStateOf(false) }
+    var particles by remember { mutableStateOf(false) }
+    var zoom by remember { mutableStateOf(false) }
 
     // null = normal symbols
     fun words(): String? = if (useText) customText.replace("\n", " ").trim().ifEmpty { null }?.plus(" ") else null
 
     fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
 
-    fun makePhoto(src: Bitmap) {
-        scope.launch {
-            isProcessing = true
-            asciiBitmap = withContext(Dispatchers.Default) {
-                convertToAsciiBitmap(src, cols.toInt(), useColor, words())
-            }
-            isProcessing = false
-        }
-    }
-
-    fun makeVideo(uri: Uri) {
+    fun makeVideo(uri: Uri?, still: Bitmap? = null) {
         scope.launch {
             isProcessing = true
             progress = 0f
             videoFile = null
+            asciiBitmap = null
             try {
                 videoFile = withContext(Dispatchers.Default) {
-                    convertVideo(context, uri, cols.toInt(), useColor, words(), drawIn) { progress = it }
+                    convertVideo(context, uri, still, cols.toInt(), useColor, words(), drawIn, particles, zoom) { progress = it }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 toast("Video failed: ${e.message}")
+            }
+            isProcessing = false
+        }
+    }
+
+    fun makePhoto(src: Bitmap) {
+        // With an effect on, a photo becomes a short video
+        if (particles || zoom) {
+            makeVideo(null, src)
+            return
+        }
+        scope.launch {
+            isProcessing = true
+            progress = 0f
+            videoFile = null
+            asciiBitmap = withContext(Dispatchers.Default) {
+                convertToAsciiBitmap(src, cols.toInt(), useColor, words())
             }
             isProcessing = false
         }
@@ -172,7 +182,7 @@ fun AsciiAppScreen() {
             if (isProcessing) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = Color(0xFFF0DCCD))
-                    if (videoUri != null) Text("${(progress * 100).toInt()}%", color = Color.White)
+                    if (progress > 0f) Text("${(progress * 100).toInt()}%", color = Color.White)
                 }
             } else if (videoFile != null) {
                 val path = videoFile!!.absolutePath
@@ -241,6 +251,23 @@ fun AsciiAppScreen() {
             Switch(checked = drawIn, onCheckedChange = { drawIn = it })
         }
 
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Particle Assemble", color = Color.White)
+            Switch(checked = particles, onCheckedChange = { particles = it })
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Slow Zoom", color = Color.White)
+            Switch(checked = zoom, onCheckedChange = { zoom = it })
+        }
+
         Spacer(Modifier.height(16.dp))
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -294,7 +321,7 @@ private fun rowsFor(width: Int, height: Int, cols: Int) =
 // Draws one frame. reveal goes 0..1 for the "draw-in" effect.
 private fun drawAscii(
     canvas: Canvas, source: Bitmap, cols: Int, rows: Int,
-    useColor: Boolean, text: String?, reveal: Float = 1f
+    useColor: Boolean, text: String?, reveal: Float = 1f, assemble: Float = 1f
 ) {
     val small = Bitmap.createScaledBitmap(source, cols, rows, true)
     canvas.drawColor(android.graphics.Color.rgb(5, 5, 20))
@@ -303,8 +330,14 @@ private fun drawAscii(
         textSize = 16f
     }
     val random = Random(7)
+    val scatter = Random(11)
+    val left = 1f - assemble.coerceIn(0f, 1f)
+    val away = left * left * left // fast at first, soft landing
     for (r in 0 until rows) {
         for (c in 0 until cols) {
+            // Where this letter flies in from
+            val startX = scatter.nextFloat() * cols * CHAR_W
+            val startY = scatter.nextFloat() * rows * CHAR_H
             if (random.nextFloat() > reveal) continue
             val pixel = small.getPixel(c, r)
             val red = android.graphics.Color.red(pixel)
@@ -322,7 +355,9 @@ private fun drawAscii(
                 text != null -> android.graphics.Color.rgb((240 * lum).toInt(), (220 * lum).toInt(), (205 * lum).toInt())
                 else -> android.graphics.Color.rgb(240, 220, 205)
             }
-            canvas.drawText(ch.toString(), c * CHAR_W.toFloat(), (r + 1) * CHAR_H - 3f, paint)
+            val x = c * CHAR_W.toFloat()
+            val y = (r + 1) * CHAR_H - 3f
+            canvas.drawText(ch.toString(), x + (startX - x) * away, y + (startY - y) * away, paint)
         }
     }
     if (small !== source) small.recycle()
@@ -356,8 +391,9 @@ private fun loadBitmap(context: android.content.Context, uri: Uri): Bitmap? = tr
 
 // Converts up to 30 seconds of video into an ASCII MP4, keeping the sound
 private suspend fun convertVideo(
-    context: android.content.Context, uri: Uri, cols: Int,
-    useColor: Boolean, text: String?, drawIn: Boolean, onProgress: (Float) -> Unit
+    context: android.content.Context, uri: Uri?, still: Bitmap?, cols: Int,
+    useColor: Boolean, text: String?, drawIn: Boolean,
+    particles: Boolean, zoom: Boolean, onProgress: (Float) -> Unit
 ): File {
     val fps = 15
     val retriever = MediaMetadataRetriever()
@@ -366,11 +402,12 @@ private suspend fun convertVideo(
     val audio = MediaExtractor()
     val file = File(context.cacheDir, "ascii_${System.currentTimeMillis()}.mp4")
     try {
-        retriever.setDataSource(context, uri)
-        val durationMs = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-            ?.toLong() ?: 0L).coerceAtMost(30_000L)
+        if (uri != null) retriever.setDataSource(context, uri)
+        val durationMs = if (uri == null) 8_000L else
+            (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLong() ?: 0L).coerceAtMost(30_000L)
         val frames = (durationMs * fps / 1000).toInt().coerceAtLeast(1)
-        val first = retriever.getFrameAtTime(0) ?: error("Cannot read this video")
+        val first = still ?: retriever.getFrameAtTime(0) ?: error("Cannot read this video")
 
         val rows = rowsFor(first.width, first.height, cols)
         val fullW = cols * CHAR_W
@@ -394,7 +431,7 @@ private suspend fun convertVideo(
 
         // Find AAC sound, if any
         var audioFormat: MediaFormat? = null
-        audio.setDataSource(context, uri, null)
+        if (uri != null) audio.setDataSource(context, uri, null)
         for (i in 0 until audio.trackCount) {
             val f = audio.getTrackFormat(i)
             if (f.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_AUDIO_AAC) {
@@ -423,8 +460,15 @@ private suspend fun convertVideo(
                     if (next == frames) {
                         encoder.queueInputBuffer(input, 0, 0, timeUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                     } else {
-                        val src = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST) ?: first
-                        drawAscii(canvas, src, cols, rows, useColor, text, if (drawIn) next.toFloat() / introFrames else 1f)
+                        val src = still
+                            ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST) ?: first
+                        val assemble = if (particles) next / minOf(3f * fps, frames / 2f) else 1f
+                        // Zoom in to 2x and back out over the whole clip
+                        val z = if (zoom) 1f + kotlin.math.sin(Math.PI * next / frames).toFloat() else 1f
+                        canvas.save()
+                        canvas.scale(z, z, fullW / 2f, fullH / 2f)
+                        drawAscii(canvas, src, cols, rows, useColor, text, if (drawIn) next.toFloat() / introFrames else 1f, assemble)
+                        canvas.restore()
                         if (src !== first) src.recycle()
                         frame.getPixels(pixels, 0, w, 0, 0, w, h)
                         fillYuv(encoder.getInputImage(input)!!, pixels, w, h)
