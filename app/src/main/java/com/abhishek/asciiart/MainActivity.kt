@@ -35,6 +35,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import java.io.File
 import java.nio.ByteBuffer
 import kotlin.random.Random
+import kotlin.math.*
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
@@ -70,13 +71,14 @@ fun AsciiAppScreen() {
     var drawIn by remember { mutableStateOf(false) }
     var particles by remember { mutableStateOf(false) }
     var zoom by remember { mutableStateOf(false) }
+    var bouquetSeed by remember { mutableStateOf<Int?>(null) }
 
     // null = normal symbols
     fun words(): String? = if (useText) customText.replace("\n", " ").trim().ifEmpty { null }?.plus(" ") else null
 
     fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
 
-    fun makeVideo(uri: Uri?, still: Bitmap? = null) {
+    fun makeVideo(uri: Uri?, still: Bitmap? = null, seed: Int? = null) {
         scope.launch {
             isProcessing = true
             progress = 0f
@@ -84,7 +86,7 @@ fun AsciiAppScreen() {
             asciiBitmap = null
             try {
                 videoFile = withContext(Dispatchers.Default) {
-                    convertVideo(context, uri, still, cols.toInt(), useColor, words(), drawIn, particles, zoom) { progress = it }
+                    convertVideo(context, uri, still, seed, cols.toInt(), useColor, words(), drawIn, particles, zoom) { progress = it }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -122,6 +124,7 @@ fun AsciiAppScreen() {
                 isProcessing = false
                 if (bmp != null) {
                     videoUri = null
+                    bouquetSeed = null
                     videoFile = null
                     sourceBitmap = bmp
                     makePhoto(bmp)
@@ -137,6 +140,7 @@ fun AsciiAppScreen() {
             sourceBitmap = null
             asciiBitmap = null
             videoUri = it
+            bouquetSeed = null
             makeVideo(it)
         }
     }
@@ -284,10 +288,12 @@ fun AsciiAppScreen() {
             }
 
             Button(
-                enabled = (sourceBitmap != null || videoUri != null) && !isProcessing,
+                enabled = (sourceBitmap != null || videoUri != null || bouquetSeed != null) && !isProcessing,
                 onClick = {
                     val video = videoUri
-                    if (video != null) makeVideo(video) else sourceBitmap?.let { makePhoto(it) }
+                    val seed = bouquetSeed
+                    if (seed != null) makeVideo(null, null, seed)
+                    else if (video != null) makeVideo(video) else sourceBitmap?.let { makePhoto(it) }
                 }
             ) {
                 Text("Redo")
@@ -299,10 +305,11 @@ fun AsciiAppScreen() {
         Button(
             enabled = !isProcessing,
             onClick = {
-                val bouquet = makeBouquet(Random.nextInt())
+                val seed = Random.nextInt()
+                bouquetSeed = seed
                 videoUri = null
-                sourceBitmap = bouquet
-                makePhoto(bouquet)
+                sourceBitmap = null
+                makeVideo(null, null, seed)
             },
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -385,110 +392,256 @@ private fun convertToAsciiBitmap(source: Bitmap, cols: Int, useColor: Boolean, t
     return output
 }
 
-// Paints a random bouquet; the same seed always gives the same one
-private fun makeBouquet(seed: Int): Bitmap {
-    val random = Random(seed)
-    val bitmap = Bitmap.createBitmap(900, 1200, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(bitmap)
+private const val TAU = 6.2831855f
+
+private class Vec3(val x: Float, val y: Float, val z: Float) {
+    operator fun plus(o: Vec3) = Vec3(x + o.x, y + o.y, z + o.z)
+    operator fun minus(o: Vec3) = Vec3(x - o.x, y - o.y, z - o.z)
+    operator fun times(k: Float) = Vec3(x * k, y * k, z * k)
+    fun dot(o: Vec3) = x * o.x + y * o.y + z * o.z
+    fun cross(o: Vec3) = Vec3(y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x)
+    fun unit(): Vec3 {
+        val l = sqrt(dot(this)).coerceAtLeast(1e-4f)
+        return Vec3(x / l, y / l, z / l)
+    }
+}
+
+private class DrawItem(val depth: Float, val draw: (Canvas) -> Unit)
+
+// A real 3D bouquet at time t (seconds): it turns, flowers bloom and sway,
+// and a butterfly flies around it. Same seed = same bouquet.
+private fun renderBouquet(seed: Int, t: Float): Bitmap {
+    val rnd = Random(seed)
+    val bmp = Bitmap.createBitmap(900, 1200, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
     canvas.drawColor(android.graphics.Color.BLACK)
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    fun hsv(h: Float, s: Float, v: Float) =
-        android.graphics.Color.HSVToColor(floatArrayOf((h + 360f) % 360f, s, v))
+    val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
 
-    // One main colour family per bouquet
-    val hue = random.nextInt(360).toFloat()
+    val spin = t * 0.45f
+    val cs = cos(spin)
+    val sn = sin(spin)
+    fun view(p: Vec3) = Vec3(p.x * cs + p.z * sn, p.y, -p.x * sn + p.z * cs)
+    fun sx(v: Vec3) = 450f + v.x * 1500f / (1500f - v.z) * 0.95f
+    fun sy(v: Vec3) = 600f - (v.y - 90f) * 1500f / (1500f - v.z) * 0.95f
+    val light = Vec3(-0.3f, 0.5f, 0.8f).unit()
+    val hue = rnd.nextInt(360).toFloat()
+    fun hsv(h: Float, s: Float, v: Float) = android.graphics.Color.HSVToColor(
+        floatArrayOf(((h % 360f) + 360f) % 360f, s.coerceIn(0f, 1f), v.coerceIn(0f, 1f))
+    )
 
-    fun petal(x: Float, y: Float, angle: Float, length: Float, width: Float, color: Int) {
-        canvas.save()
-        canvas.rotate(angle, x, y)
-        val path = Path().apply {
-            moveTo(x, y)
-            cubicTo(x + length * 0.25f, y - width, x + length * 0.7f, y - width * 0.7f, x + length, y)
-            cubicTo(x + length * 0.7f, y + width * 0.7f, x + length * 0.25f, y + width, x, y)
+    val back = ArrayList<DrawItem>()   // wrapping paper and ribbon
+    val front = ArrayList<DrawItem>()  // leaves, flowers, butterfly
+
+    // A flat 3D shape, shaded by how much it faces the light
+    fun poly(
+        list: ArrayList<DrawItem>, pts: List<Vec3>, h: Float, s: Float, v: Float,
+        smooth: Boolean, bias: Float = 0f, depth: Float? = null
+    ) {
+        val q = pts.map { view(it) }
+        val n = (q[1] - q[0]).cross(q[2] - q[0]).unit()
+        val b = 0.4f + 0.6f * abs(n.dot(light))
+        val d = depth ?: (q.sumOf { it.z.toDouble() }.toFloat() / q.size + bias)
+        val color = hsv(h, s, v * b)
+        val edge = hsv(h, s * 0.45f, v * b + 0.25f)
+        val xs = FloatArray(q.size) { sx(q[it]) }
+        val ys = FloatArray(q.size) { sy(q[it]) }
+        list.add(DrawItem(d) { c ->
+            val k = xs.size
+            val path = Path()
+            if (smooth) {
+                path.moveTo((xs[k - 1] + xs[0]) / 2, (ys[k - 1] + ys[0]) / 2)
+                for (i in 0 until k) {
+                    val j = (i + 1) % k
+                    path.quadTo(xs[i], ys[i], (xs[i] + xs[j]) / 2, (ys[i] + ys[j]) / 2)
+                }
+            } else {
+                path.moveTo(xs[0], ys[0])
+                for (i in 1 until k) path.lineTo(xs[i], ys[i])
+            }
+            path.close()
+            fill.color = color
+            c.drawPath(path, fill)
+            line.strokeWidth = 2.5f
+            line.color = edge
+            c.drawPath(path, line)
+        })
+    }
+
+    // A curved petal / leaf / wing from `base`, bending from dir to dir2
+    fun petal(
+        list: ArrayList<DrawItem>, base: Vec3, dir: Vec3, dir2: Vec3, side: Vec3,
+        len: Float, w: Float, h: Float, s: Float, v: Float, bias: Float = 0f, depth: Float? = null
+    ) {
+        val m1 = base + dir * (len * 0.3f)
+        val m2 = base + dir * (len * 0.55f) + (dir2 - dir) * (len * 0.1f)
+        val tip = base + dir2 * len
+        poly(
+            list, listOf(base, m1 + side * (0.7f * w), m2 + side * w, tip, tip,
+                m2 - side * w, m1 - side * (0.7f * w)),
+            h, s, v, true, bias, depth
+        )
+    }
+
+    fun basis(axis: Vec3): Pair<Vec3, Vec3> {
+        val ref = if (abs(axis.y) > 0.9f) Vec3(1f, 0f, 0f) else Vec3(0f, 1f, 0f)
+        val ex = axis.cross(ref).unit()
+        return ex to axis.cross(ex).unit()
+    }
+
+    // ---- Wrapping paper (a folded cone) ----
+    val n = 28
+    val tipPoint = Vec3(0f, -470f, 0f)
+    fun coneRadius(y: Float) = 390f * (y + 470f) / 640f
+    val rim = (0..n).map { j ->
+        val a = j * TAU / n
+        val r = 390f * (1f + 0.07f * sin(5f * a + 1f))
+        Vec3(r * cos(a), 170f + 25f * sin(3f * a), r * sin(a))
+    }
+    val up = Vec3(0f, 1f, 0f)
+    for (j in 0 until n) {
+        val fd = (view(tipPoint).z + view(rim[j]).z + view(rim[j + 1]).z) / 3f
+        poly(back, listOf(tipPoint, rim[j], rim[j + 1]), hue, 0.32f, if (j % 2 == 0) 0.85f else 0.68f, false, depth = fd)
+        // ribbon band around the paper
+        val a1 = j * TAU / n
+        val a2 = (j + 1) * TAU / n
+        val r1 = coneRadius(-310f)
+        val r2 = coneRadius(-260f)
+        poly(
+            back, listOf(
+                Vec3(r1 * cos(a1), -310f, r1 * sin(a1)), Vec3(r1 * cos(a2), -310f, r1 * sin(a2)),
+                Vec3(r2 * cos(a2), -260f, r2 * sin(a2)), Vec3(r2 * cos(a1), -260f, r2 * sin(a1))
+            ), 20f, 0.08f, 0.95f, false, depth = fd + 0.5f
+        )
+    }
+    // bow on the ribbon
+    run {
+        val ang = 0.3f
+        val jb = (ang / (TAU / n)).toInt()
+        val fd = (view(tipPoint).z + view(rim[jb]).z + view(rim[jb + 1]).z) / 3f
+        val bd = fd + if (fd > 0f) 150f else -150f
+        val o = Vec3(cos(ang), 0f, sin(ang))
+        val tg = Vec3(-sin(ang), 0f, cos(ang))
+        val c = Vec3(o.x * (coneRadius(-285f) + 4f), -285f, o.z * (coneRadius(-285f) + 4f))
+        for (sg in listOf(1f, -1f)) {
+            val d = (tg * sg + o * 0.35f + up * 0.35f).unit()
+            petal(back, c, d, d, d.cross(o).unit(), 125f, 50f, 20f, 0.08f, 0.97f, depth = bd)
+            val dt = (up * -1f + tg * (sg * 0.3f) + o * 0.45f).unit()
+            petal(back, c, dt, dt, dt.cross(tg).unit(), 120f, 22f, 20f, 0.08f, 0.9f, depth = bd - 1f)
         }
-        paint.style = Paint.Style.FILL
-        paint.color = color
-        canvas.drawPath(path, paint)
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 5f
-        paint.color = android.graphics.Color.argb(150, 255, 235, 240)
-        canvas.drawPath(path, paint)
-        paint.style = Paint.Style.FILL
-        canvas.restore()
     }
 
-    fun lily(x: Float, y: Float, size: Float) {
-        val turn = random.nextFloat() * 60f
-        val color = hsv(hue + random.nextInt(-12, 13), 0.7f, 0.9f)
-        for (i in 0 until 6) petal(x, y, turn + i * 60f, size, size * 0.35f, color)
-        for (i in 0 until 6) petal(x, y, turn + i * 60f, size * 0.5f, size * 0.1f, hsv(hue, 0.25f, 1f))
-        for (i in 0 until 5) {
-            val a = Math.toRadians((turn + i * 72f + 20f).toDouble())
-            val ex = x + (kotlin.math.cos(a) * size * 0.55f).toFloat()
-            val ey = y + (kotlin.math.sin(a) * size * 0.55f).toFloat()
-            paint.color = android.graphics.Color.rgb(215, 230, 150)
-            paint.strokeWidth = 6f
-            canvas.drawLine(x, y, ex, ey, paint)
-            paint.color = android.graphics.Color.rgb(230, 120, 30)
-            canvas.drawCircle(ex, ey, size * 0.07f, paint)
+    // ---- Leaves ----
+    for (i in 0 until 20) {
+        val th = rnd.nextFloat() * TAU
+        val ph = 0.55f + rnd.nextFloat() * 0.9f
+        val len = 330f + rnd.nextFloat() * 70f
+        val gh = 120f + rnd.nextInt(30)
+        val sw = 0.06f * sin(t * 1.4f + i)
+        val d = Vec3(sin(ph) * cos(th) + sw, cos(ph), sin(ph) * sin(th)).unit()
+        val d2 = Vec3(d.x, d.y - 0.35f, d.z).unit()
+        petal(front, Vec3(0f, 160f, 0f), d, d2, d.cross(up).unit(), len, 55f, gh, 0.6f, 0.45f, bias = -80f)
+    }
+
+    // ---- Flowers (lilies and roses) ----
+    val dome = Vec3(0f, 300f, 0f)
+    for (i in 0 until 30) {
+        val th = rnd.nextFloat() * TAU
+        val ph = sqrt(rnd.nextFloat()) * 1.25f
+        val dd = Vec3(sin(ph) * cos(th), cos(ph), sin(ph) * sin(th))
+        val rad = 230f + rnd.nextFloat() * 70f
+        val phase = rnd.nextFloat() * TAU
+        val isLily = rnd.nextFloat() < 0.55f
+        val size = if (isLily) 120f + rnd.nextInt(45) else 80f + rnd.nextInt(30)
+        val delay = rnd.nextFloat() * 2.5f
+        val twist = rnd.nextFloat() * TAU
+        val shift = rnd.nextInt(-14, 15)
+        val roseWarm = rnd.nextBoolean()
+
+        val sway = 0.08f * sin(t * 1.6f + phase)
+        val axis = Vec3(dd.x + sway, dd.y + 0.05f * cos(t * 1.3f + phase), dd.z + sway * 0.7f).unit()
+        val c = dome + dd * rad + axis * (4f * sin(t * 2f + phase))
+        val b = ((t - delay) / 2.8f).coerceIn(0f, 1f)
+        val open = (b * b * (3f - 2f * b) + 0.04f * sin(t * 2.2f + phase)).coerceIn(0f, 1f)
+        val (ex, ey) = basis(axis)
+
+        if (isLily) {
+            val h = hue + shift
+            for (k in 0 until 6) {
+                val beta = twist + k * TAU / 6f
+                val radial = ex * cos(beta) + ey * sin(beta)
+                val a = 0.15f + open * 1.05f
+                val a2 = a + 0.5f * open
+                val dir = axis * cos(a) + radial * sin(a)
+                val dir2 = axis * cos(a2) + radial * sin(a2)
+                val side = axis.cross(radial).unit()
+                petal(front, c, dir, dir2, side, size, size * 0.30f, h, 0.65f, 0.95f)
+                petal(front, c, dir, dir2, side, size * 0.85f, size * 0.07f, h, 0.15f, 1f, bias = 2f)
+            }
+            if (open > 0.3f) for (k in 0 until 5) {
+                val beta = twist + 0.5f + k * TAU / 5f
+                val radial = ex * cos(beta) + ey * sin(beta)
+                val e = c + axis * (size * 0.35f) + radial * (size * 0.3f * open)
+                val ev = view(e)
+                val cv = view(c)
+                front.add(DrawItem(ev.z + 3f) { cn ->
+                    line.strokeWidth = 4f
+                    line.color = android.graphics.Color.rgb(215, 230, 150)
+                    cn.drawLine(sx(cv), sy(cv), sx(ev), sy(ev), line)
+                    fill.color = android.graphics.Color.rgb(230, 120, 30)
+                    cn.drawCircle(sx(ev), sy(ev), size * 0.06f, fill)
+                })
+            }
+        } else {
+            val h = if (roseWarm) hue + 25f else 35f
+            for (ring in 0 until 5) {
+                val rr = size * (1f - ring * 0.17f)
+                val a = 0.12f + open * (1f - ring * 0.17f)
+                val a2 = a + 0.7f * open
+                for (k in 0 until 5) {
+                    val beta = twist + ring * 0.63f + k * TAU / 5f
+                    val radial = ex * cos(beta) + ey * sin(beta)
+                    val dir = axis * cos(a) + radial * sin(a)
+                    val dir2 = axis * cos(a2) + radial * sin(a2)
+                    petal(front, c + axis * (ring * size * 0.07f), dir, dir2, axis.cross(radial).unit(),
+                        rr * 0.8f, rr * 0.55f, h, 0.5f, 0.55f + ring * 0.1f)
+                }
+            }
         }
     }
 
-    fun rose(x: Float, y: Float, size: Float) {
-        val roseHue = if (random.nextBoolean()) hue + 25f else 40f
-        for (ring in 0 until 5) {
-            val radius = size * (1f - ring * 0.18f)
-            val color = hsv(roseHue, 0.45f, 0.6f + ring * 0.08f)
-            val turn = random.nextFloat() * 90f
-            for (i in 0 until 5) petal(x, y, turn + i * 72f, radius, radius * 0.6f, color)
+    // ---- Butterfly flying around the bouquet ----
+    run {
+        val bt = t * 0.55f
+        val flutter = 25f * sin(t * 9f)
+        val bp = Vec3(430f * sin(bt), 640f + 120f * sin(bt * 1.7f) + flutter, 420f * cos(bt))
+        val fwd = Vec3(cos(bt), 0f, -sin(bt)).unit()
+        val right = fwd.cross(up).unit()
+        val flap = 0.15f + 0.9f * abs(sin(t * 14f))
+        for (sg in listOf(1f, -1f)) {
+            val w = right * (sg * cos(flap)) + up * sin(flap)
+            val upper = (w + fwd * 0.4f).unit()
+            val lower = (w - fwd * 0.6f).unit()
+            petal(front, bp + fwd * 6f, upper, upper, fwd, 115f, 50f, 210f, 0.85f, 0.95f)
+            petal(front, bp - fwd * 4f, lower, lower, fwd, 80f, 38f, 200f, 0.8f, 0.9f)
         }
+        val head = view(bp + fwd * 30f)
+        val tail = view(bp - fwd * 28f)
+        front.add(DrawItem(view(bp).z + 2f) { cn ->
+            line.strokeWidth = 9f
+            line.color = android.graphics.Color.rgb(30, 30, 50)
+            cn.drawLine(sx(head), sy(head), sx(tail), sy(tail), line)
+        })
     }
 
-    // Leaves behind the flowers
-    for (i in 0 until 22) {
-        petal(450f, 520f, i * 360f / 22 + random.nextInt(10), 300f + random.nextInt(80), 60f,
-            hsv(110f + random.nextInt(30), 0.6f, 0.35f + random.nextFloat() * 0.2f))
-    }
-
-    // Flowers in a round dome
-    fun flower(x: Float, y: Float) {
-        if (random.nextFloat() < 0.55f) lily(x, y, 110f + random.nextInt(40))
-        else rose(x, y, 75f + random.nextInt(30))
-    }
-    for (i in 0 until 26) {
-        val a = random.nextFloat() * 2 * Math.PI.toFloat()
-        val d = kotlin.math.sqrt(random.nextFloat())
-        flower(450f + kotlin.math.cos(a) * d * 270f, 430f + kotlin.math.sin(a) * d * 230f)
-    }
-
-    // Wrapping paper
-    val paper = hsv(hue, 0.3f, 0.75f)
-    fun shape(vararg p: Float, color: Int) {
-        val path = Path()
-        path.moveTo(p[0], p[1])
-        for (i in 2 until p.size step 2) path.lineTo(p[i], p[i + 1])
-        path.close()
-        paint.color = color
-        canvas.drawPath(path, paint)
-    }
-    shape(100f, 520f, 450f, 680f, 800f, 520f, 500f, 1040f, 400f, 1040f, color = paper)
-    shape(100f, 520f, 450f, 680f, 430f, 1040f, 400f, 1040f, color = hsv(hue, 0.35f, 0.62f))
-    shape(400f, 1040f, 500f, 1040f, 570f, 1160f, 330f, 1160f, color = paper)
-
-    // Ribbon
-    val ribbon = android.graphics.Color.rgb(245, 235, 225)
-    petal(450f, 1040f, 160f, 150f, 45f, ribbon)
-    petal(450f, 1040f, 20f, 150f, 45f, ribbon)
-    petal(450f, 1040f, 70f, 140f, 18f, ribbon)
-    petal(450f, 1040f, 110f, 140f, 18f, ribbon)
-
-    // A butterfly, somewhere near the top
-    val bx = if (random.nextBoolean()) 130f else 770f
-    val by = 120f + random.nextInt(120)
-    val blue = android.graphics.Color.rgb(40, 150, 255)
-    for (angle in listOf(-35f, -145f)) petal(bx, by, angle, 110f, 50f, blue)
-    for (angle in listOf(35f, 145f)) petal(bx, by, angle, 75f, 35f, blue)
-    return bitmap
+    back.sortBy { it.depth }
+    back.forEach { it.draw(canvas) }
+    front.sortBy { it.depth }
+    front.forEach { it.draw(canvas) }
+    return bmp
 }
 
 // Loads a smaller copy so big photos don't crash the app
@@ -512,7 +665,7 @@ private fun loadBitmap(context: android.content.Context, uri: Uri): Bitmap? = tr
 
 // Converts up to 30 seconds of video into an ASCII MP4, keeping the sound
 private suspend fun convertVideo(
-    context: android.content.Context, uri: Uri?, still: Bitmap?, cols: Int,
+    context: android.content.Context, uri: Uri?, still: Bitmap?, bouquetSeed: Int?, cols: Int,
     useColor: Boolean, text: String?, drawIn: Boolean,
     particles: Boolean, zoom: Boolean, onProgress: (Float) -> Unit
 ): File {
@@ -524,11 +677,11 @@ private suspend fun convertVideo(
     val file = File(context.cacheDir, "ascii_${System.currentTimeMillis()}.mp4")
     try {
         if (uri != null) retriever.setDataSource(context, uri)
-        val durationMs = if (uri == null) 8_000L else
+        val durationMs = if (bouquetSeed != null) 12_000L else if (uri == null) 8_000L else
             (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLong() ?: 0L).coerceAtMost(30_000L)
         val frames = (durationMs * fps / 1000).toInt().coerceAtLeast(1)
-        val first = still ?: retriever.getFrameAtTime(0) ?: error("Cannot read this video")
+        val first = still ?: bouquetSeed?.let { renderBouquet(it, 0f) } ?: retriever.getFrameAtTime(0) ?: error("Cannot read this video")
 
         val rows = rowsFor(first.width, first.height, cols)
         val fullW = cols * CHAR_W
@@ -581,7 +734,7 @@ private suspend fun convertVideo(
                     if (next == frames) {
                         encoder.queueInputBuffer(input, 0, 0, timeUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                     } else {
-                        val src = still
+                        val src = still ?: bouquetSeed?.let { renderBouquet(it, timeUs / 1_000_000f) }
                             ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST) ?: first
                         val assemble = if (particles) next / minOf(3f * fps, frames / 2f) else 1f
                         // Zoom in to 2x and back out over the whole clip
