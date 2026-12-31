@@ -304,19 +304,21 @@ fun AsciiAppScreen() {
         Spacer(Modifier.height(10.dp))
 
         Text("Scenes (new one each time)", color = Color.White)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            listOf("Bouquet", "Fireworks", "Sakura").forEachIndexed { index, name ->
-                Button(
-                    enabled = !isProcessing,
-                    onClick = {
-                        val seed = Random.nextInt()
-                        bouquetSeed = seed
-                        sceneId = index
-                        videoUri = null
-                        sourceBitmap = null
-                        makeVideo(null, null, seed, index)
-                    }
-                ) { Text(name) }
+        listOf("Bouquet", "Fireworks", "Sakura", "Rose").withIndex().chunked(2).forEach { rowItems ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                rowItems.forEach { (index, name) ->
+                    Button(
+                        enabled = !isProcessing,
+                        onClick = {
+                            val seed = Random.nextInt()
+                            bouquetSeed = seed
+                            sceneId = index
+                            videoUri = null
+                            sourceBitmap = null
+                            makeVideo(null, null, seed, index)
+                        }
+                    ) { Text(name) }
+                }
             }
         }
 
@@ -699,15 +701,361 @@ private fun mixColor(a: Int, b: Int, k: Float): Int {
     ) + 0 * c
 }
 
+private fun hash01(i: Int, salt: Int): Float {
+    var h = i * 374761393 + salt * 668265263
+    h = (h xor (h ushr 13)) * 1274126177.toInt()
+    h = h xor (h ushr 16)
+    return (h and 0xFFFFFF) / 16777216f
+}
+
+private const val GOLDEN = 2.3999631f
+
+private class RosePhase(val start: Float, val fn: String, val status: String, val lines: List<String>)
+
+private val ROSE_PHASES = listOf(
+    RosePhase(0f, "grow_stem()", "growing stem", listOf(
+        "def grow_stem(t):",
+        "    '''A bent tube: lines of code climbing towards the flower.'''",
+        "    y = np.linspace(-1.95, 0.03, 90)",
+        "    bend = 0.16 * np.sin(1.1 * y) + 0.012 * np.sin(0.8 * y + t)",
+        "    path = np.stack([bend, y, 0.05 * np.sin(1.4 * y)], -1)",
+        "    return tube(path, radius=0.04 + 0.055 * smooth(-0.22, 0.03, y))"
+    )),
+    RosePhase(2f, "grow_leaves()", "unfurling leaves", listOf(
+        "def grow_leaves(t):",
+        "    '''Serrated blades: height, heading, length, lift each.'''",
+        "    for h, a, L, lift in LEAVES:",
+        "        blade = np.linspace(0, 1, 24)",
+        "        droop = lift - 1.2 * blade",
+        "        edge = 1 + 0.18 * np.sin(60 * blade)",
+        "        place(blade, droop, edge * width(blade))"
+    )),
+    RosePhase(3.6f, "grow_petals()", "forming petals", listOf(
+        "PETALS = 42",
+        "GOLDEN = np.pi * (3 - np.sqrt(5))",
+        "def grow_petals(bloom, t):",
+        "    for k in range(PETALS):",
+        "        turn = k * GOLDEN",
+        "        spread = lerp(0.2, 1.4, bloom * q)",
+        "        radius = np.cumsum(np.sin(spread)) * step"
+    )),
+    RosePhase(6.2f, "pose()", "blooming", listOf(
+        "def pose(self, t):",
+        "    bloom = 0.16 + 0.84 * smooth(5.6, 11.4, t)",
+        "    breath = 0.012 * np.sin(1.6 * t)",
+        "    sway = 0.030 * np.sin(0.9 * t)",
+        "    parts = {'petals': grow_petals(bloom, t),",
+        "             'stem': grow_stem(t),",
+        "             'leaves': grow_leaves(t)}"
+    )),
+    RosePhase(9f, "drift()", "releasing glyphs", listOf(
+        "def drift(age, home, normal, seed, t):",
+        "    '''Detach characters: they peel off, rise and dissolve.'''",
+        "    a = np.maximum(age, 0)[:, None]",
+        "    push = normal * (0.25 + 0.05 * a ** 2)",
+        "    rise = np.array([0.0, 0.16, 0.0]) * a",
+        "    return home + push + rise + wind"
+    )),
+    RosePhase(11.6f, "render_frame()", "rendering", listOf(
+        "def render_frame(self, frame):",
+        "    '''Python objects in, one finished image out.'''",
+        "    t = frame / self.timeline.fps",
+        "    self.camera.look(*self.episode.camera(t))",
+        "    pose = self.episode.pose(t)",
+        "    letters = self.place_letters(pose, t)",
+        "    return self.composite(glow, t)"
+    ))
+)
+
+// A rose built only from letters: the stem climbs, a bud forms from
+// scattered glyphs, 42 petals bloom along a golden spiral, and letters peel off.
+private fun renderRose(seed: Int, t: Float, totalSeconds: Float): Bitmap {
+    val W = 900
+    val H = 1200
+    val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+    val cv = Canvas(bmp)
+    cv.drawColor(android.graphics.Color.rgb(2, 3, 6))
+
+    val cap = 24000
+    val sxA = FloatArray(cap)
+    val syA = FloatArray(cap)
+    val dpA = FloatArray(cap)
+    val colA = IntArray(cap)
+    val chA = CharArray(cap)
+    var n = 0
+    var total = 0
+
+    val yaw = 0.55f * sin(t * 0.33f + seed % 7)
+    val cy = cos(yaw)
+    val sy = sin(yaw)
+    val pitch = 0.3f
+    val cp = cos(pitch)
+    val sp = sin(pitch)
+    val light = Vec3(-0.4f, 0.65f, 0.65f).unit()
+
+    val letters = "ROSEPETALBLOOM"
+    val digits = "01{}[]<>/#"
+
+    fun hsvC(h: Float, s: Float, v: Float, a: Float): Int {
+        val c = android.graphics.Color.HSVToColor(floatArrayOf(((h % 360f) + 360f) % 360f, s.coerceIn(0f, 1f), v.coerceIn(0f, 1f)))
+        return android.graphics.Color.argb((255 * a).toInt().coerceIn(0, 255), android.graphics.Color.red(c), android.graphics.Color.green(c), android.graphics.Color.blue(c))
+    }
+
+    fun add(p: Vec3, nrm: Vec3, h: Float, s: Float, v: Float, a: Float, ch: Char) {
+        total++
+        if (a <= 0.02f || n >= cap) return
+        val x1 = p.x * cy + p.z * sy
+        val z1 = -p.x * sy + p.z * cy
+        val y2 = p.y * cp - z1 * sp
+        val z2 = p.y * sp + z1 * cp
+        val f = 6.5f / (6.5f - z2)
+        sxA[n] = 450f + x1 * f * 250f
+        syA[n] = 440f - y2 * f * 250f
+        dpA[n] = z2
+        val nx = nrm.x * cy + nrm.z * sy
+        val nz = -nrm.x * sy + nrm.z * cy
+        val ny = nrm.y * cp - nz * sp
+        val nz2 = nrm.y * sp + nz * cp
+        val lit = abs(nx * light.x + ny * light.y + nz2 * light.z)
+        colA[n] = hsvC(h, s, v * (0.3f + 0.7f * lit), a)
+        chA[n] = ch
+        n++
+    }
+
+    fun stemAt(s: Float): Vec3 {
+        val y = -1.95f + 1.98f * s
+        return Vec3(0.16f * sin(1.1f * y) + 0.03f * sin(0.9f * t - y), y, 0.05f * sin(1.4f * y + 1f))
+    }
+    val c = stemAt(1f)
+    val up = Vec3(0f, 1f, 0f)
+
+    // soft pink glow behind the flower
+    run {
+        val bl = ease(3.5f, 8f, t)
+        val gx = 450f
+        val gy = 440f - c.y * 250f
+        val gp = Paint(Paint.ANTI_ALIAS_FLAG)
+        gp.shader = RadialGradient(
+            gx, gy, 330f,
+            android.graphics.Color.argb((55 * bl).toInt(), 255, 40, 120),
+            android.graphics.Color.argb(0, 255, 40, 120), Shader.TileMode.CLAMP
+        )
+        cv.drawCircle(gx, gy, 330f, gp)
+    }
+
+    // ---- stem ----
+    val grown = ease(0f, 3f, t)
+    val ns = 100
+    for (i in 0..ns) {
+        val s = i.toFloat() / ns
+        if (s > grown) break
+        val p0 = stemAt(s)
+        val p1 = stemAt((s + 0.01f).coerceAtMost(1f))
+        val r = 0.04f + 0.012f * s
+        val tip = ((s - (grown - 0.07f)) / 0.07f).coerceIn(0f, 1f)
+        for (k in 0 until 8) {
+            val a = k * TAU / 8f + i * 0.7f
+            val dir = Vec3(cos(a), 0f, sin(a))
+            val home = p0 + dir * r
+            val hh = hash01(i * 8 + k, 1)
+            val pos = home + Vec3(hh - 0.5f, hash01(i * 8 + k, 2) - 0.3f, hash01(i * 8 + k, 3) - 0.5f) * (0.9f * tip)
+            add(pos, dir, 140f, 0.75f, 0.85f, 1f - 0.6f * tip, digits[(i + k) % digits.length])
+        }
+    }
+
+    // ---- leaves ----
+    val leafH = floatArrayOf(0.2f, 0.45f, 0.62f)
+    val leafA = floatArrayOf(2.9f, -0.15f, 2.3f)
+    val leafL = floatArrayOf(0.85f, 0.95f, 0.6f)
+    for (li in 0 until 3) {
+        val g = ease(1.6f + li * 0.6f, 4.2f + li * 0.6f, t)
+        if (g <= 0f) continue
+        val base = stemAt(leafH[li])
+        val rad = Vec3(cos(leafA[li]), 0f, sin(leafA[li]))
+        val tan = Vec3(-sin(leafA[li]), 0f, cos(leafA[li]))
+        var pos = base
+        val nu = 26
+        for (j in 0..nu) {
+            val u = j.toFloat() / nu
+            val el = 0.55f - 1.25f * u
+            val dir = (rad * cos(el) + up * sin(el)).unit()
+            pos = pos + dir * (leafL[li] * g / nu)
+            val w = 0.19f * sin(PI.toFloat() * u.pow(0.8f)) * (1f + 0.2f * sin(u * 70f)) * g
+            val nrm = tan.cross(dir).unit()
+            for (m in -5..5) {
+                val v = m / 5f
+                val q = pos + tan * (v * w) + up * (-abs(v) * 0.04f)
+                val vein = if (abs(v) < 0.12f) 0.25f else 0f
+                val hh = hash01(li * 1000 + j * 11 + m, 4)
+                val sc = if (g < 1f) (1f - g) * 0.5f else 0f
+                add(q + Vec3(hh - 0.5f, hh * 0.5f, 0.5f - hh) * sc, nrm, 135f + 10f * v, 0.72f - vein, 0.72f + vein, g, digits[(j + m + 8) % digits.length])
+            }
+        }
+    }
+
+    // ---- sepals under the flower ----
+    for (k in 0 until 5) {
+        val g = ease(3.2f, 5f, t)
+        if (g <= 0f) break
+        val ph = k * TAU / 5f + 0.4f
+        val rad = Vec3(cos(ph), 0f, sin(ph))
+        val tan = Vec3(-sin(ph), 0f, cos(ph))
+        var pos = c + up * -0.03f
+        for (j in 0..10) {
+            val u = j / 10f
+            val el = -0.5f - 0.6f * ease(5f, 10f, t) * 0.6f - 0.5f * u
+            val dir = (rad * cos(el) + up * sin(el)).unit()
+            pos = pos + dir * (0.3f * g / 10f)
+            val w = 0.05f * sin(PI.toFloat() * u.pow(0.7f)) * g
+            for (m in -2..2) add(pos + tan * (m / 2f * w), rad, 140f, 0.8f, 0.8f, g, digits[(j + m + 4) % digits.length])
+        }
+    }
+
+    // ---- petals ----
+    val bloom = ease(4.2f, 11.6f, t) * 0.9f + 0.1f * ease(3.2f, 5f, t)
+    val driftOn = ease(8.6f, 10f, t)
+    val npet = 42
+    val nu = 22
+    val nv = 17
+    val spine = Array(nu + 1) { Vec3(0f, 0f, 0f) }
+    val spineDir = Array(nu + 1) { Vec3(0f, 1f, 0f) }
+    for (k in 0 until npet) {
+        val q = k / (npet - 1f)
+        val phi = k * GOLDEN
+        val rad = Vec3(cos(phi), 0f, sin(phi))
+        val tan = Vec3(-sin(phi), 0f, cos(phi))
+        val open = ease(0f, 1f, (bloom - 0.62f * (1f - q)) / 0.4f)
+        val r0 = 0.035f + 0.2f * q + 0.1f * q * open
+        val len = 0.5f + 0.5f * q
+        val a0 = 0.04f + open * (0.15f + 0.95f * q) + 0.03f * sin(t * 1.6f + k)
+        val curl = 0.1f + open * (0.2f + 1.25f * q)
+        var p = c + up * (0.01f * k.toFloat() / npet) + rad * r0
+        for (j in 0..nu) {
+            val u = j.toFloat() / nu
+            val al = a0 + curl * u
+            val d = (up * cos(al) + rad * sin(al)).unit()
+            spine[j] = p
+            spineDir[j] = d
+            p = p + d * (len / nu)
+        }
+        val start = 2.2f + 1.8f * hash01(k, 9)
+        val asm = ease(start, start + 1.8f, t)
+        val width = 0.3f + 0.24f * q
+        val hue = 338f + 10f * hash01(k, 5) - 14f * (1f - q)
+        for (j in 0..nu) {
+            val u = j.toFloat() / nu
+            val w = width * sqrt(u) * (1f - 0.55f * u.pow(4))
+            val spt = spine[j]
+            val d = spineDir[j]
+            val nrm = tan.cross(d).unit()
+            for (m in 0 until nv) {
+                val v = m / (nv - 1f) * 2f - 1f
+                val hf = 1f - 0.18f * v * v
+                val ruffle = 0.028f * open * sin(9f * v + 3f * phi) * u * u
+                var home = spt + tan * (v * w) - rad * (0.3f * v * v * w * (1f - 0.5f * open)) + nrm * ruffle
+                if (hf < 1f) home = home - d * ((1f - hf) * (len / nu) * (nu - j) * 0.6f * u)
+                val id = k * 1000 + j * 40 + m
+                val h1 = hash01(id, 6)
+                var pos = home
+                var al = asm
+                if (asm < 1f) {
+                    pos = home + Vec3(h1 - 0.5f, hash01(id, 7) - 0.15f, hash01(id, 8) - 0.5f) * (1.4f * (1f - asm))
+                }
+                // letters peel off the flower and dissolve
+                if (driftOn > 0f && h1 < 0.16f) {
+                    val age = ((t - 8.6f) * 0.55f + hash01(id, 10) * 3f) % 3f
+                    val ag = age.coerceAtLeast(0f)
+                    pos = pos + nrm * (0.25f * ag + 0.05f * ag * ag) * driftOn + Vec3(0.08f * ag, 0.16f * ag, 0.02f * ag) * driftOn
+                    al = asm * (1f - (ag / 3f) * driftOn)
+                }
+                val shade = 0.55f + 0.45f * u
+                add(pos, nrm, hue, 0.82f - 0.25f * (1f - u) * 0.3f, (0.5f + 0.5f * q) * shade + 0.2f, al, letters[(k * 3 + j + m) % letters.length])
+            }
+        }
+    }
+
+    // ---- sort far to near and draw glyphs ----
+    val keys = LongArray(n) { i ->
+        (((dpA[i] + 10f) * 10000f).toLong() shl 20) or i.toLong()
+    }
+    keys.sort()
+    val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        textSize = 11f
+        textAlign = Paint.Align.CENTER
+    }
+    val buf = CharArray(1)
+    for (key in keys) {
+        val i = (key and 0xFFFFF).toInt()
+        tp.color = colA[i]
+        buf[0] = chA[i]
+        cv.drawText(buf, 0, 1, sxA[i], syA[i] + 4f, tp)
+    }
+
+    // ---- code panel ----
+    val py0 = 930f
+    val panel = Paint(Paint.ANTI_ALIAS_FLAG)
+    panel.color = android.graphics.Color.rgb(8, 10, 16)
+    cv.drawRect(0f, py0, W.toFloat(), H.toFloat(), panel)
+    panel.color = android.graphics.Color.rgb(30, 34, 46)
+    cv.drawRect(0f, py0, W.toFloat(), py0 + 2f, panel)
+    var idx = ROSE_PHASES.indexOfLast { t >= it.start }.coerceAtLeast(0)
+    val ph = ROSE_PHASES[idx]
+    val end = if (idx + 1 < ROSE_PHASES.size) ROSE_PHASES[idx + 1].start else totalSeconds
+    val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE; textSize = 17f }
+    txt.color = android.graphics.Color.rgb(170, 175, 190)
+    cv.drawText("episodes/rose.py > ${ph.fn}", 24f, py0 + 36f, txt)
+    txt.color = android.graphics.Color.rgb(90, 230, 150)
+    txt.textAlign = Paint.Align.RIGHT
+    cv.drawText("● ${ph.status}", W - 24f, py0 + 36f, txt)
+    txt.textAlign = Paint.Align.LEFT
+    val allChars = ph.lines.sumOf { it.length }
+    var shown = (((t - ph.start) / (end - ph.start) * 1.5f).coerceIn(0f, 1f) * allChars).toInt()
+    val keyword = Regex("^(\\s*)(def|for|return|PETALS|GOLDEN)\\b")
+    var ly = py0 + 82f
+    for ((ln, line) in ph.lines.withIndex()) {
+        val part = line.take(shown.coerceAtLeast(0))
+        shown -= line.length
+        txt.color = android.graphics.Color.rgb(70, 75, 95)
+        cv.drawText("${ln + 40}", 24f, ly, txt)
+        txt.color = if (keyword.containsMatchIn(line)) android.graphics.Color.rgb(200, 150, 255) else android.graphics.Color.rgb(215, 220, 230)
+        cv.drawText(part, 84f, ly, txt)
+        if (part.length < line.length || (shown < 0 && part.isNotEmpty())) {
+            if (part.length < line.length) {
+                val w = txt.measureText(part)
+                txt.color = android.graphics.Color.rgb(90, 230, 150)
+                cv.drawRect(84f + w, ly - 14f, 84f + w + 9f, ly + 3f, txt)
+                break
+            }
+        }
+        ly += 27f
+    }
+    val frameNow = (t * 15f).toInt()
+    val frameAll = (totalSeconds * 15f).toInt()
+    txt.color = android.graphics.Color.rgb(120, 125, 145)
+    txt.textSize = 15f
+    cv.drawText("frame ${"%03d".format(frameNow)}/$frameAll", 24f, H - 26f, txt)
+    val bw = 360f
+    panel.color = android.graphics.Color.rgb(30, 34, 46)
+    cv.drawRect(300f, H - 38f, 300f + bw, H - 28f, panel)
+    panel.color = android.graphics.Color.rgb(90, 230, 150)
+    cv.drawRect(300f, H - 38f, 300f + bw * (t / totalSeconds).coerceIn(0f, 1f), H - 28f, panel)
+    txt.textAlign = Paint.Align.RIGHT
+    cv.drawText("%,d / %,d glyphs".format(n, total), W - 24f, H - 26f, txt)
+    return bmp
+}
+
 private fun renderScene(scene: Int, seed: Int, t: Float): Bitmap = when (scene) {
     1 -> renderFireworks(seed, t)
     2 -> renderSakura(seed, t)
+    3 -> renderRose(seed, t, sceneDuration(3) / 1000f)
     else -> renderBouquet(seed, t)
 }
 
 private fun sceneDuration(scene: Int): Long = when (scene) {
     1 -> 16_000L
     2 -> 14_000L
+    3 -> 14_000L
     else -> 12_000L
 }
 
@@ -1125,7 +1473,11 @@ private suspend fun convertVideo(
                         val z = if (zoom) 1f + kotlin.math.sin(Math.PI * next / frames).toFloat() else 1f
                         canvas.save()
                         canvas.scale(z, z, fullW / 2f, fullH / 2f)
-                        drawAscii(canvas, src, cols, rows, useColor, text, if (drawIn) next.toFloat() / introFrames else 1f, assemble)
+                        if (bouquetSeed != null && scene == 3) {
+                            canvas.drawBitmap(src, null, RectF(0f, 0f, fullW.toFloat(), fullH.toFloat()), null)
+                        } else {
+                            drawAscii(canvas, src, cols, rows, useColor, text, if (drawIn) next.toFloat() / introFrames else 1f, assemble)
+                        }
                         canvas.restore()
                         if (src !== first) src.recycle()
                         frame.getPixels(pixels, 0, w, 0, 0, w, h)
