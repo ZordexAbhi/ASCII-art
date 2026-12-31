@@ -336,6 +336,7 @@ fun AsciiAppScreen() {
         ) {
             Text("Save to Gallery")
         }
+        Spacer(Modifier.height(80.dp))
     }
 }
 
@@ -1045,7 +1046,408 @@ private fun renderRose(seed: Int, t: Float, totalSeconds: Float): Bitmap {
     return bmp
 }
 
+private fun drawCodePanel(
+    cv: Canvas, W: Int, H: Int, file: String, phases: List<RosePhase>,
+    t: Float, totalSeconds: Float, n: Int, total: Int
+) {
+    val py0 = 930f
+    val panel = Paint(Paint.ANTI_ALIAS_FLAG)
+    panel.color = android.graphics.Color.rgb(8, 10, 16)
+    cv.drawRect(0f, py0, W.toFloat(), H.toFloat(), panel)
+    panel.color = android.graphics.Color.rgb(30, 34, 46)
+    cv.drawRect(0f, py0, W.toFloat(), py0 + 2f, panel)
+    val idx = phases.indexOfLast { t >= it.start }.coerceAtLeast(0)
+    val ph = phases[idx]
+    val end = if (idx + 1 < phases.size) phases[idx + 1].start else totalSeconds
+    val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE; textSize = 17f }
+    txt.color = android.graphics.Color.rgb(170, 175, 190)
+    cv.drawText("$file > ${ph.fn}", 24f, py0 + 36f, txt)
+    txt.color = android.graphics.Color.rgb(90, 230, 150)
+    txt.textAlign = Paint.Align.RIGHT
+    cv.drawText("● ${ph.status}", W - 24f, py0 + 36f, txt)
+    txt.textAlign = Paint.Align.LEFT
+    val allChars = ph.lines.sumOf { it.length }
+    var shown = (((t - ph.start) / (end - ph.start) * 1.5f).coerceIn(0f, 1f) * allChars).toInt()
+    val keyword = Regex("^(\\s*)(def|for|return)\\b")
+    var ly = py0 + 82f
+    for ((ln, line) in ph.lines.withIndex()) {
+        val part = line.take(shown.coerceAtLeast(0))
+        shown -= line.length
+        txt.color = android.graphics.Color.rgb(70, 75, 95)
+        cv.drawText("${ln + 40}", 24f, ly, txt)
+        txt.color = if (keyword.containsMatchIn(line)) android.graphics.Color.rgb(200, 150, 255) else android.graphics.Color.rgb(215, 220, 230)
+        cv.drawText(part, 84f, ly, txt)
+        if (part.length < line.length) {
+            val w = txt.measureText(part)
+            txt.color = android.graphics.Color.rgb(90, 230, 150)
+            cv.drawRect(84f + w, ly - 14f, 84f + w + 9f, ly + 3f, txt)
+            break
+        }
+        ly += 27f
+    }
+    txt.color = android.graphics.Color.rgb(120, 125, 145)
+    txt.textSize = 15f
+    cv.drawText("frame ${"%03d".format((t * 15f).toInt())}/${(totalSeconds * 15f).toInt()}", 24f, H - 26f, txt)
+    panel.color = android.graphics.Color.rgb(30, 34, 46)
+    cv.drawRect(300f, H - 38f, 660f, H - 28f, panel)
+    panel.color = android.graphics.Color.rgb(90, 230, 150)
+    cv.drawRect(300f, H - 38f, 300f + 360f * (t / totalSeconds).coerceIn(0f, 1f), H - 28f, panel)
+    txt.textAlign = Paint.Align.RIGHT
+    cv.drawText("%,d / %,d glyphs".format(n, total), W - 24f, H - 26f, txt)
+}
+
+private val BOUQUET_PHASES = listOf(
+    RosePhase(0f, "wrap_paper()", "folding paper", listOf(
+        "def wrap_paper(t):",
+        "    '''A cone of letters, folded into 14 facets.'''",
+        "    s = np.linspace(0, 1, 50)[:, None]",
+        "    a = np.linspace(0, TAU, 120)[None, :]",
+        "    r = 1.05 * s * (1 + 0.07 * s * np.sin(5 * a + 1))",
+        "    return np.stack([r * np.cos(a), -1.95 + 2.1 * s, r * np.sin(a)], -1)"
+    )),
+    RosePhase(2.6f, "grow_leaves()", "unfurling leaves", listOf(
+        "def grow_leaves(t):",
+        "    '''Serrated blades fan out from the heart of the bouquet.'''",
+        "    for i in range(15):",
+        "        lift = lerp(0.55, 1.0, rng.random())",
+        "        droop = lift - 0.8 * blade",
+        "        place(blade, droop, 0.2 * np.sin(np.pi * blade ** 0.8))"
+    )),
+    RosePhase(4.2f, "plant_flowers()", "planting flowers", listOf(
+        "def plant_flowers(rng):",
+        "    spots = poisson_disc(dome, min_dist=0.36)",
+        "    for pos in spots:",
+        "        axis = normalize(pos - dome.center)",
+        "        kind = lily if rng.random() < 0.5 else rose",
+        "        yield kind(pos, axis, size=rng.uniform(0.3, 0.6))"
+    )),
+    RosePhase(6.6f, "bloom()", "blooming", listOf(
+        "def bloom(flower, t):",
+        "    open = smooth(flower.delay, flower.delay + 3.5, t)",
+        "    breath = 0.012 * np.sin(1.6 * t + flower.phase)",
+        "    for k, petal in enumerate(flower.petals):",
+        "        petal.spread = lerp(0.12, 0.9 + 0.6 * petal.q, open + breath)",
+        "        petal.curl = 0.35 + 0.6 * open"
+    )),
+    RosePhase(9f, "fly_butterflies()", "butterflies", listOf(
+        "def fly_butterflies(t):",
+        "    for phase, speed in ((0.0, 1.0), (2.6, -0.8)):",
+        "        angle = t * 0.55 * speed + phase",
+        "        flap = 0.15 + 0.9 * abs(np.sin(t * 14))",
+        "        yield wings(path(angle), flap)"
+    )),
+    RosePhase(11.4f, "drift()", "releasing glyphs", listOf(
+        "def drift(age, home, normal, seed, t):",
+        "    '''Detach characters: they peel off, rise and dissolve.'''",
+        "    a = np.maximum(age, 0)[:, None]",
+        "    push = normal * (0.25 + 0.05 * a ** 2)",
+        "    return home + push + rise * a + wind"
+    ))
+)
+
+private fun renderBouquetGlyphs(seed: Int, t: Float, totalSeconds: Float): Bitmap {
+    val rnd = Random(seed)
+    val W = 900
+    val H = 1200
+    val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+    val cv = Canvas(bmp)
+    cv.drawColor(android.graphics.Color.rgb(2, 3, 6))
+
+    val cap = 44000
+    val sxA = FloatArray(cap)
+    val syA = FloatArray(cap)
+    val dpA = FloatArray(cap)
+    val colA = IntArray(cap)
+    val chA = CharArray(cap)
+    var n = 0
+    var total = 0
+
+    val yaw = t * 0.32f + (seed % 6)
+    val cy = cos(yaw)
+    val sy = sin(yaw)
+    val pitch = 0.28f
+    val cp = cos(pitch)
+    val sp = sin(pitch)
+    val light = Vec3(-0.4f, 0.65f, 0.65f).unit()
+    val up = Vec3(0f, 1f, 0f)
+
+    fun hsvC(h: Float, s: Float, v: Float, a: Float): Int {
+        val c = android.graphics.Color.HSVToColor(floatArrayOf(((h % 360f) + 360f) % 360f, s.coerceIn(0f, 1f), v.coerceIn(0f, 1f)))
+        return android.graphics.Color.argb((255 * a).toInt().coerceIn(0, 255), android.graphics.Color.red(c), android.graphics.Color.green(c), android.graphics.Color.blue(c))
+    }
+
+    fun add(p: Vec3, nrm: Vec3, h: Float, s: Float, v: Float, a: Float, ch: Char) {
+        total++
+        if (a <= 0.02f || n >= cap) return
+        val x1 = p.x * cy + p.z * sy
+        val z1 = -p.x * sy + p.z * cy
+        val y2 = p.y * cp - z1 * sp
+        val z2 = p.y * sp + z1 * cp
+        val f = 7f / (7f - z2)
+        sxA[n] = 450f + x1 * f * 235f
+        syA[n] = 410f - y2 * f * 235f
+        dpA[n] = z2
+        val nx = nrm.x * cy + nrm.z * sy
+        val nz = -nrm.x * sy + nrm.z * cy
+        val ny = nrm.y * cp - nz * sp
+        val nz2 = nrm.y * sp + nz * cp
+        val lit = abs(nx * light.x + ny * light.y + nz2 * light.z)
+        colA[n] = hsvC(h, s, v * (0.3f + 0.7f * lit), a)
+        chA[n] = ch
+        n++
+    }
+
+    val driftOn = ease(10f, 11.6f, t)
+    val LET = "BOUQUETFLORA"
+    val DIG = "01{}[]<>/#"
+
+    // A curved sheet of letters: petal, leaf or wing
+    fun blade(
+        base: Vec3, d0: Vec3, d1: Vec3, side: Vec3, len: Float, w0: Float, nu: Int, nv: Int,
+        h: Float, s: Float, v: Float, a: Float, id0: Int, chars: String, shape: Int, flowerDrift: Boolean
+    ) {
+        if (a <= 0f || len <= 0f) return
+        var p = base
+        for (j in 0..nu) {
+            val u = j.toFloat() / nu
+            val d = (d0 * (1f - u) + d1 * u).unit()
+            val w = w0 * when (shape) {
+                0 -> sin(PI.toFloat() * u.pow(0.75f)) * (1f - 0.25f * u)
+                1 -> sqrt(u) * (1f - 0.55f * u.pow(4))
+                2 -> sin(PI.toFloat() * u.pow(0.8f)) * (1f + 0.2f * sin(u * 60f))
+                else -> sin(PI.toFloat() * u.pow(0.6f))
+            }
+            val nrm = side.cross(d).unit()
+            for (m in 0 until nv) {
+                val vv = m / (nv - 1f) * 2f - 1f
+                val id = id0 + j * 53 + m
+                val h1 = hash01(id, 41)
+                val home = p + side * (vv * w) + nrm * (0.03f * vv * vv * len)
+                var pos = home
+                var al = a
+                if (a < 1f) pos = home + Vec3(h1 - 0.5f, hash01(id, 42) - 0.15f, hash01(id, 43) - 0.5f) * (1.3f * (1f - a))
+                if (flowerDrift && driftOn > 0f && h1 < 0.14f) {
+                    val ag = (((t - 10f) * 0.55f + hash01(id, 44) * 3f) % 3f).coerceAtLeast(0f)
+                    pos = pos + nrm * ((0.25f * ag + 0.05f * ag * ag) * driftOn) + Vec3(0.08f * ag, 0.16f * ag, 0.02f * ag) * driftOn
+                    al = a * (1f - ag / 3f * driftOn)
+                }
+                var hh = h
+                var ss = s * (1f - 0.3f * abs(vv).pow(3))
+                var vb = v * (0.72f + 0.28f * u)
+                if (abs(vv) < 0.1f) {
+                    vb *= 0.82f
+                    ss = (ss + 0.15f).coerceAtMost(1f)
+                }
+                if (shape == 0 && abs(vv) < 0.65f && u > 0.2f && u < 0.75f && hash01(id, 45) < 0.07f) {
+                    hh -= 12f
+                    ss = 0.95f
+                    vb = 0.5f
+                }
+                add(pos, nrm, hh, ss, vb, al, chars[Math.floorMod(j + m + id0, chars.length)])
+            }
+            p = p + d * (len / nu)
+        }
+    }
+
+    val hues = floatArrayOf(335f, 350f, 12f, 285f, 205f)
+    val hue = hues[rnd.nextInt(hues.size)]
+    val paperHue = hue + 8f
+
+    // ---- wrapping paper: a folded cone of slanted letters ----
+    val grown = ease(0f, 2.6f, t)
+    val rows = 50
+    val cols = 120
+    for (i in 0..rows) {
+        val s = i.toFloat() / rows
+        if (s > grown) break
+        val y = -1.95f + 2.1f * s
+        val rr = 1.05f * s
+        val tip = ((s - (grown - 0.08f)) / 0.08f).coerceIn(0f, 1f)
+        for (j in 0 until cols) {
+            val a = j * TAU / cols
+            val wob = 1f + (0.07f * sin(5f * a + 1f) + 0.04f * sin(11f * a)) * s
+            val pos0 = Vec3(rr * wob * cos(a), y + 0.05f * sin(3f * a) * s * s, rr * wob * sin(a))
+            val nrm = Vec3(cos(a), 0.35f, sin(a)).unit()
+            val facet = if ((a / (TAU / 14f)).toInt() % 2 == 0) 1f else 0.78f
+            val id = i * cols + j
+            var pos = pos0
+            if (tip > 0f) pos = pos0 + Vec3(hash01(id, 21) - 0.5f, hash01(id, 22) - 0.3f, hash01(id, 23) - 0.5f) * (0.8f * tip)
+            add(pos, nrm, paperHue + 8f * sin(a * 3f), 0.3f, 0.78f * facet, 1f - 0.6f * tip, "/|\\=-"[(i + j) % 5])
+        }
+    }
+
+    // ---- ribbon band and bow ----
+    if (grown > 0.3f) {
+        val ra = ease(1.6f, 3f, t)
+        for (r in 0 until 4) {
+            val s = 0.26f + r * 0.012f
+            val y = -1.95f + 2.1f * s
+            for (j in 0 until 110) {
+                val a = j * TAU / 110f
+                val rr = 1.05f * s * 1.02f
+                add(Vec3(rr * cos(a), y, rr * sin(a)), Vec3(cos(a), 0.2f, sin(a)), 30f, 0.1f, 0.95f, ra, "=#"[(j + r) % 2])
+            }
+        }
+        val ang = 0.5f
+        val rs = 1.05f * 0.28f * 1.03f
+        val by = -1.95f + 2.1f * 0.28f
+        val o = Vec3(cos(ang), 0f, sin(ang))
+        val tg = Vec3(-sin(ang), 0f, cos(ang))
+        val bc = Vec3(rs * cos(ang), by, rs * sin(ang))
+        for (sg in listOf(1f, -1f)) {
+            val dA = (tg * sg + o * 0.4f + up * 0.55f).unit()
+            val dB = (tg * (sg * 1.1f) + o * 0.5f - up * 0.1f).unit()
+            blade(bc, dA, dB, dA.cross(o).unit(), 0.42f, 0.14f, 12, 8, 30f, 0.08f, 0.97f, ra, 7001 + (if (sg > 0) 0 else 400), "RIBN", 3, false)
+            val dt = (up * -1f + tg * (sg * 0.3f) + o * 0.5f).unit()
+            blade(bc, dt, dt, dt.cross(tg).unit(), 0.45f, 0.06f, 10, 5, 30f, 0.08f, 0.9f, ra, 7900 + (if (sg > 0) 0 else 400), "RIBN", 0, false)
+        }
+        for (k in 0 until 14) {
+            add(bc + Vec3(hash01(k, 51) - 0.5f, hash01(k, 52) - 0.5f, hash01(k, 53) - 0.5f) * 0.1f, o, 30f, 0.1f, 1f, ra, '@')
+        }
+    }
+
+    // ---- leaves ----
+    for (i in 0 until 15) {
+        val th = rnd.nextFloat() * TAU
+        val e = 0.55f + rnd.nextFloat() * 0.45f
+        val d0 = Vec3(cos(th) * cos(e), sin(e), sin(th) * cos(e)).unit()
+        val d1 = (d0 + Vec3(0f, -0.9f, 0f)).unit()
+        val g = ease(2.6f + i * 0.08f, 5.2f + i * 0.08f, t)
+        val lh = 125f + rnd.nextInt(30)
+        val len = 1.0f + rnd.nextFloat() * 0.35f
+        blade(Vec3(0f, 0.1f, 0f), d0, d1, d0.cross(up).unit(), len * g, 0.2f, 14, 7, lh, 0.65f, 0.5f, g, 3000 + i * 211, DIG, 2, true)
+    }
+
+    // ---- flowers ----
+    fun lily(cc: Vec3, axis: Vec3, size: Float, open: Float, asm: Float, hh: Float, id: Int, twist: Float) {
+        val (ex, ey) = perpBasis(axis)
+        for (k in 0 until 6) {
+            val beta = twist + k * TAU / 6f
+            val radial = ex * cos(beta) + ey * sin(beta)
+            val a0 = 0.12f + open * 0.75f
+            val a1 = a0 + 0.35f + open * 0.6f
+            val d0 = (axis * cos(a0) + radial * sin(a0)).unit()
+            val d1 = (axis * cos(a1) + radial * sin(a1)).unit()
+            blade(cc, d0, d1, axis.cross(radial).unit(), size, size * 0.26f, 11, 8, hh, 0.7f, 0.95f, asm, id + k * 997, LET, 0, true)
+        }
+        if (open > 0.35f && asm > 0.9f) {
+            val pe = (open - 0.35f) / 0.65f
+            for (k in 0 until 6) {
+                val beta = twist + 0.5f + k * TAU / 6f
+                val radial = ex * cos(beta) + ey * sin(beta)
+                val dir = (axis * cos(0.3f) + radial * sin(0.3f + 0.5f * open)).unit()
+                for (j in 0..7) {
+                    add(cc + dir * (size * 0.8f * pe * j / 7f), radial, 80f, 0.4f, 0.9f, 1f, '|')
+                }
+                val tipP = cc + dir * (size * 0.8f * pe)
+                for (q in 0 until 7) {
+                    val o2 = Vec3(hash01(id + k * 9 + q, 61) - 0.5f, hash01(id + k * 9 + q, 62) - 0.5f, hash01(id + k * 9 + q, 63) - 0.5f) * (size * 0.1f)
+                    add(tipP + o2, radial, 25f, 0.95f, 0.95f, 1f, '@')
+                }
+            }
+            for (j in 0..6) add(cc + axis * (size * 0.9f * pe * j / 6f), ex, 95f, 0.5f, 0.85f, 1f, ':')
+        }
+    }
+
+    fun rose(cc: Vec3, axis: Vec3, size: Float, open: Float, asm: Float, hh: Float, id: Int, twist: Float) {
+        val (ex, ey) = perpBasis(axis)
+        val counts = intArrayOf(3, 4, 4)
+        for (ring in 0 until 3) {
+            val rr = size * (1f - ring * 0.2f)
+            for (k in 0 until counts[ring]) {
+                val beta = twist + ring * 0.9f + k * TAU / counts[ring]
+                val radial = ex * cos(beta) + ey * sin(beta)
+                val a0 = 0.1f + open * (0.15f + ring * 0.3f)
+                val a1 = a0 + 0.3f + 0.5f * open * (0.4f + ring * 0.3f)
+                val d0 = (axis * cos(a0) + radial * sin(a0)).unit()
+                val d1 = (axis * cos(a1) + radial * sin(a1)).unit()
+                blade(cc + axis * (ring * 0.015f), d0, d1, axis.cross(radial).unit(), rr * 0.95f, rr * 0.55f, 8, 7,
+                    hh, 0.6f + ring * 0.05f, 0.5f + ring * 0.15f, asm, id + ring * 311 + k * 97, LET, 1, true)
+            }
+        }
+    }
+
+    val centers = ArrayList<Vec3>()
+    var tries = 0
+    var fi = 0
+    while (centers.size < 22 && tries < 600) {
+        tries++
+        val th = rnd.nextFloat() * TAU
+        val ph = sqrt(rnd.nextFloat()) * 1.25f
+        val dd = Vec3(sin(ph) * cos(th), cos(ph), sin(ph) * sin(th))
+        if (centers.any { (it - dd).dot(it - dd) < 0.13f }) continue
+        centers.add(dd)
+        val isLily = rnd.nextFloat() < 0.5f
+        val size = if (isLily) 0.46f + rnd.nextFloat() * 0.14f else 0.3f + rnd.nextFloat() * 0.08f
+        val delay = 4.4f + rnd.nextFloat() * 3.2f
+        val phase = rnd.nextFloat() * TAU
+        val twist = rnd.nextFloat() * TAU
+        val shift = rnd.nextInt(-14, 15)
+        val warm = rnd.nextBoolean()
+        val sway = 0.05f * sin(t * 1.6f + phase)
+        val axis = Vec3(dd.x + sway, dd.y, dd.z + sway * 0.7f).unit()
+        val cc = dd * (0.93f + 0.06f * sin(t * 2f + phase)) + Vec3(0f, 0.05f, 0f)
+        val asm = ease(delay - 2f, delay, t)
+        val open = (ease(delay, delay + 3.6f, t) + 0.03f * sin(t * 2.2f + phase)).coerceIn(0f, 1f)
+        val id = 20000 + fi * 4001
+        fi++
+        if (isLily) lily(cc, axis, size, open, asm, hue + shift, id, twist)
+        else rose(cc, axis, size, open, asm, if (warm) hue + 22f else 38f, id, twist)
+    }
+
+    // ---- butterflies ----
+    fun butterfly(ph: Float, hb: Float, rad: Float, spd: Float, id: Int) {
+        val g = ease(8f, 9.6f, t)
+        if (g <= 0f) return
+        val bt = t * 0.55f * spd + ph
+        val bp = Vec3(rad * sin(bt), 0.55f + 0.25f * sin(bt * 1.7f) + 0.05f * sin(t * 9f + ph), rad * 0.98f * cos(bt))
+        val fwd = Vec3(cos(bt), 0f, -sin(bt)).unit() * (if (spd < 0f) -1f else 1f)
+        val right = fwd.cross(up).unit()
+        val flap = 0.15f + 0.9f * abs(sin(t * 14f))
+        for (sg in listOf(1f, -1f)) {
+            val w = right * (sg * cos(flap)) + up * sin(flap)
+            val upper = (w + fwd * 0.4f).unit()
+            val lower = (w - fwd * 0.6f).unit()
+            blade(bp + fwd * 0.03f, upper, upper, fwd, 0.5f, 0.24f, 9, 8, hb, 0.85f, 1f, g, id + (if (sg > 0) 0 else 700), "@#", 3, false)
+            blade(bp - fwd * 0.02f, lower, lower, fwd, 0.36f, 0.17f, 8, 7, hb - 10f, 0.8f, 0.9f, g, id + 1400 + (if (sg > 0) 0 else 700), "@#", 3, false)
+        }
+        for (j in 0..7) add(bp + fwd * (0.15f - 0.04f * j), up, 230f, 0.3f, 0.35f, g, 'o')
+    }
+    butterfly(0f, 210f, 1.35f, 1f, 50000)
+    butterfly(2.6f, 285f, 1.5f, -0.8f, 52000)
+
+    // ---- falling petals and sparkles ----
+    if (t > 4f) for (i in 0 until 40) {
+        val life = 6f + hash01(i, 71) * 4f
+        val a = (t + hash01(i, 72) * life) % life
+        val x0 = hash01(i, 73) * 2.2f - 1.1f
+        val z0 = hash01(i, 74) * 2.2f - 1.1f
+        val ph2 = hash01(i, 75) * TAU
+        val pos = Vec3(x0 + 0.12f * sin(a * 1.2f + ph2), 1.4f - a / life * 3.2f, z0 + 0.12f * cos(a * 1.1f + ph2))
+        add(pos, up, hue, 0.45f, 1f, 0.8f * ease(4f, 5.5f, t), "*.+"[i % 3])
+    }
+
+    // ---- sort far to near and draw ----
+    val keys = LongArray(n) { i -> (((dpA[i] + 10f) * 10000f).toLong() shl 20) or i.toLong() }
+    keys.sort()
+    val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        textSize = 11f
+        textAlign = Paint.Align.CENTER
+    }
+    val buf = CharArray(1)
+    for (key in keys) {
+        val i = (key and 0xFFFFF).toInt()
+        tp.color = colA[i]
+        buf[0] = chA[i]
+        cv.drawText(buf, 0, 1, sxA[i], syA[i] + 4f, tp)
+    }
+    drawCodePanel(cv, W, H, "episodes/bouquet.py", BOUQUET_PHASES, t, totalSeconds, n, total)
+    return bmp
+}
+
 private fun renderScene(scene: Int, seed: Int, t: Float): Bitmap = when (scene) {
+    0 -> renderBouquetGlyphs(seed, t, sceneDuration(0) / 1000f)
     1 -> renderFireworks(seed, t)
     2 -> renderSakura(seed, t)
     3 -> renderRose(seed, t, sceneDuration(3) / 1000f)
@@ -1053,6 +1455,7 @@ private fun renderScene(scene: Int, seed: Int, t: Float): Bitmap = when (scene) 
 }
 
 private fun sceneDuration(scene: Int): Long = when (scene) {
+    0 -> 14_000L
     1 -> 16_000L
     2 -> 14_000L
     3 -> 14_000L
@@ -1473,7 +1876,7 @@ private suspend fun convertVideo(
                         val z = if (zoom) 1f + kotlin.math.sin(Math.PI * next / frames).toFloat() else 1f
                         canvas.save()
                         canvas.scale(z, z, fullW / 2f, fullH / 2f)
-                        if (bouquetSeed != null && scene == 3) {
+                        if (bouquetSeed != null && (scene == 0 || scene == 3)) {
                             canvas.drawBitmap(src, null, RectF(0f, 0f, fullW.toFloat(), fullH.toFloat()), null)
                         } else {
                             drawAscii(canvas, src, cols, rows, useColor, text, if (drawIn) next.toFloat() / introFrames else 1f, assemble)
