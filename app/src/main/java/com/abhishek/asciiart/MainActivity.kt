@@ -60,7 +60,7 @@ fun AsciiAppScreen() {
 
     var sourceBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var asciiBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var cols by remember { mutableFloatStateOf(100f) }
+    var cols by remember { mutableFloatStateOf(140f) }
     var useColor by remember { mutableStateOf(true) }
     var isProcessing by remember { mutableStateOf(false) }
     var useText by remember { mutableStateOf(false) }
@@ -72,13 +72,14 @@ fun AsciiAppScreen() {
     var particles by remember { mutableStateOf(false) }
     var zoom by remember { mutableStateOf(false) }
     var bouquetSeed by remember { mutableStateOf<Int?>(null) }
+    var sceneId by remember { mutableIntStateOf(0) }
 
     // null = normal symbols
     fun words(): String? = if (useText) customText.replace("\n", " ").trim().ifEmpty { null }?.plus(" ") else null
 
     fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
 
-    fun makeVideo(uri: Uri?, still: Bitmap? = null, seed: Int? = null) {
+    fun makeVideo(uri: Uri?, still: Bitmap? = null, seed: Int? = null, scene: Int = 0) {
         scope.launch {
             isProcessing = true
             progress = 0f
@@ -86,7 +87,7 @@ fun AsciiAppScreen() {
             asciiBitmap = null
             try {
                 videoFile = withContext(Dispatchers.Default) {
-                    convertVideo(context, uri, still, seed, cols.toInt(), useColor, words(), drawIn, particles, zoom) { progress = it }
+                    convertVideo(context, uri, still, seed, scene, cols.toInt(), useColor, words(), drawIn, particles, zoom) { progress = it }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -216,8 +217,8 @@ fun AsciiAppScreen() {
         Slider(
             value = cols,
             onValueChange = { cols = it },
-            valueRange = 50f..160f,
-            steps = 10
+            valueRange = 50f..200f,
+            steps = 14
         )
 
         Row(
@@ -292,7 +293,7 @@ fun AsciiAppScreen() {
                 onClick = {
                     val video = videoUri
                     val seed = bouquetSeed
-                    if (seed != null) makeVideo(null, null, seed)
+                    if (seed != null) makeVideo(null, null, seed, sceneId)
                     else if (video != null) makeVideo(video) else sourceBitmap?.let { makePhoto(it) }
                 }
             ) {
@@ -302,18 +303,21 @@ fun AsciiAppScreen() {
 
         Spacer(Modifier.height(10.dp))
 
-        Button(
-            enabled = !isProcessing,
-            onClick = {
-                val seed = Random.nextInt()
-                bouquetSeed = seed
-                videoUri = null
-                sourceBitmap = null
-                makeVideo(null, null, seed)
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("New Bouquet")
+        Text("Scenes (new one each time)", color = Color.White)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            listOf("Bouquet", "Fireworks", "Sakura").forEachIndexed { index, name ->
+                Button(
+                    enabled = !isProcessing,
+                    onClick = {
+                        val seed = Random.nextInt()
+                        bouquetSeed = seed
+                        sceneId = index
+                        videoUri = null
+                        sourceBitmap = null
+                        makeVideo(null, null, seed, index)
+                    }
+                ) { Text(name) }
+            }
         }
 
         Spacer(Modifier.height(10.dp))
@@ -535,7 +539,7 @@ private fun renderBouquet(seed: Int, t: Float): Bitmap {
     }
 
     // ---- Leaves ----
-    for (i in 0 until 20) {
+    for (i in 0 until 30) {
         val th = rnd.nextFloat() * TAU
         val ph = 0.55f + rnd.nextFloat() * 0.9f
         val len = 330f + rnd.nextFloat() * 70f
@@ -548,7 +552,7 @@ private fun renderBouquet(seed: Int, t: Float): Bitmap {
 
     // ---- Flowers (lilies and roses) ----
     val dome = Vec3(0f, 300f, 0f)
-    for (i in 0 until 30) {
+    for (i in 0 until 40) {
         val th = rnd.nextFloat() * TAU
         val ph = sqrt(rnd.nextFloat()) * 1.25f
         val dd = Vec3(sin(ph) * cos(th), cos(ph), sin(ph) * sin(th))
@@ -580,6 +584,14 @@ private fun renderBouquet(seed: Int, t: Float): Bitmap {
                 val side = axis.cross(radial).unit()
                 petal(front, c, dir, dir2, side, size, size * 0.30f, h, 0.65f, 0.95f)
                 petal(front, c, dir, dir2, side, size * 0.85f, size * 0.07f, h, 0.15f, 1f, bias = 2f)
+                if (open > 0.5f) for (sp in 0 until 4) {
+                    val spot = c + dir * (size * (0.35f + sp * 0.12f)) + side * (size * 0.05f * (if (sp % 2 == 0) 1f else -1f))
+                    val sv = view(spot)
+                    front.add(DrawItem(sv.z + 4f) { cn ->
+                        fill.color = android.graphics.Color.rgb(150, 20, 70)
+                        cn.drawCircle(sx(sv), sy(sv), size * 0.025f, fill)
+                    })
+                }
             }
             if (open > 0.3f) for (k in 0 until 5) {
                 val beta = twist + 0.5f + k * TAU / 5f
@@ -614,19 +626,19 @@ private fun renderBouquet(seed: Int, t: Float): Bitmap {
     }
 
     // ---- Butterfly flying around the bouquet ----
-    run {
-        val bt = t * 0.55f
-        val flutter = 25f * sin(t * 9f)
-        val bp = Vec3(430f * sin(bt), 640f + 120f * sin(bt * 1.7f) + flutter, 420f * cos(bt))
-        val fwd = Vec3(cos(bt), 0f, -sin(bt)).unit()
+    fun butterfly(ph: Float, hb: Float, rad: Float, spd: Float) {
+        val bt = t * 0.55f * spd + ph
+        val flutter = 25f * sin(t * 9f + ph)
+        val bp = Vec3(rad * sin(bt), 640f + 120f * sin(bt * 1.7f) + flutter, rad * 0.98f * cos(bt))
+        val fwd = Vec3(cos(bt), 0f, -sin(bt)).unit() * (if (spd < 0f) -1f else 1f)
         val right = fwd.cross(up).unit()
         val flap = 0.15f + 0.9f * abs(sin(t * 14f))
         for (sg in listOf(1f, -1f)) {
             val w = right * (sg * cos(flap)) + up * sin(flap)
             val upper = (w + fwd * 0.4f).unit()
             val lower = (w - fwd * 0.6f).unit()
-            petal(front, bp + fwd * 6f, upper, upper, fwd, 115f, 50f, 210f, 0.85f, 0.95f)
-            petal(front, bp - fwd * 4f, lower, lower, fwd, 80f, 38f, 200f, 0.8f, 0.9f)
+            petal(front, bp + fwd * 6f, upper, upper, fwd, 115f, 50f, hb, 0.85f, 0.95f)
+            petal(front, bp - fwd * 4f, lower, lower, fwd, 80f, 38f, hb - 10f, 0.8f, 0.9f)
         }
         val head = view(bp + fwd * 30f)
         val tail = view(bp - fwd * 28f)
@@ -636,11 +648,383 @@ private fun renderBouquet(seed: Int, t: Float): Bitmap {
             cn.drawLine(sx(head), sy(head), sx(tail), sy(tail), line)
         })
     }
+    butterfly(0f, 210f, 430f, 1f)
+    butterfly(2.6f, 285f, 480f, -0.8f)
+
+    // falling petals
+    for (i in 0 until 28) {
+        val life = 6f + rnd.nextFloat() * 4f
+        val off = rnd.nextFloat() * life
+        val x0 = rnd.nextFloat() * 500f - 250f
+        val z0 = rnd.nextFloat() * 500f - 250f
+        val ph2 = rnd.nextFloat() * TAU
+        val a = (t + off) % life
+        val pv = view(Vec3(x0 + 40f * sin(a * 1.2f + ph2), 650f - a / life * 1000f, z0 + 40f * cos(a * 1.1f + ph2)))
+        front.add(DrawItem(pv.z + 5f) { cn ->
+            fill.color = hsv(hue, 0.4f, 1f)
+            cn.drawOval(sx(pv) - 6f, sy(pv) - 3f, sx(pv) + 6f, sy(pv) + 3f, fill)
+        })
+    }
+    // twinkling sparkles
+    for (i in 0 until 50) {
+        val a = rnd.nextFloat() * TAU
+        val d = rnd.nextFloat() * 380f
+        val sv = view(Vec3(cos(a) * d, 200f + rnd.nextFloat() * 520f, sin(a) * d))
+        val tw = abs(sin(t * 3f + i))
+        front.add(DrawItem(sv.z + 6f) { cn ->
+            fill.color = android.graphics.Color.argb((255 * tw * tw).toInt(), 255, 255, 255)
+            cn.drawCircle(sx(sv), sy(sv), 2.6f, fill)
+        })
+    }
 
     back.sortBy { it.depth }
     back.forEach { it.draw(canvas) }
     front.sortBy { it.depth }
     front.forEach { it.draw(canvas) }
+    return bmp
+}
+
+private fun ease(a: Float, b: Float, x: Float): Float {
+    val k = ((x - a) / (b - a)).coerceIn(0f, 1f)
+    return k * k * (3f - 2f * k)
+}
+
+private fun mixColor(a: Int, b: Int, k: Float): Int {
+    val c = android.graphics.Color.rgb(0, 0, 0)
+    fun m(x: Int, y: Int) = (x * (1f - k) + y * k).toInt().coerceIn(0, 255)
+    return android.graphics.Color.rgb(
+        m(android.graphics.Color.red(a), android.graphics.Color.red(b)),
+        m(android.graphics.Color.green(a), android.graphics.Color.green(b)),
+        m(android.graphics.Color.blue(a), android.graphics.Color.blue(b))
+    ) + 0 * c
+}
+
+private fun renderScene(scene: Int, seed: Int, t: Float): Bitmap = when (scene) {
+    1 -> renderFireworks(seed, t)
+    2 -> renderSakura(seed, t)
+    else -> renderBouquet(seed, t)
+}
+
+private fun sceneDuration(scene: Int): Long = when (scene) {
+    1 -> 16_000L
+    2 -> 14_000L
+    else -> 12_000L
+}
+
+// Night fireworks over a lit bridge
+private fun renderFireworks(seed: Int, t: Float): Bitmap {
+    val rnd = Random(seed)
+    val bmp = Bitmap.createBitmap(900, 1200, Bitmap.Config.ARGB_8888)
+    val cv = Canvas(bmp)
+    cv.drawColor(android.graphics.Color.rgb(2, 3, 12))
+    val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+    fun rgb(a: Int, r: Int, g: Int, b: Int) = android.graphics.Color.argb(a.coerceIn(0, 255), r, g, b)
+
+    p.style = Paint.Style.FILL
+    for (i in 0 until 140) {
+        val x = rnd.nextFloat() * 900f
+        val y = rnd.nextFloat() * 950f
+        val sp = 1f + rnd.nextFloat() * 2f
+        p.color = rgb((40 + 110 * abs(sin(t * sp + i))).toInt(), 255, 255, 255)
+        cv.drawCircle(x, y, 1.4f, p)
+    }
+
+    // Plan the show first, so the bridge can glow with it
+    val count = 8
+    val tb = FloatArray(count) { 1.2f + it * 1.5f + rnd.nextFloat() * 0.4f }
+    val bx = FloatArray(count) { 160f + rnd.nextFloat() * 580f }
+    val by = FloatArray(count) { 190f + rnd.nextFloat() * 320f }
+    val kind = IntArray(count) { rnd.nextInt(3) }
+    val hueB = FloatArray(count) { rnd.nextFloat() * 360f }
+    val sd = IntArray(count) { rnd.nextInt() }
+    var flash = 0f
+    for (i in 0 until count) {
+        val age = t - tb[i]
+        if (age in 0f..1.4f) flash += 1f - age / 1.4f
+    }
+
+    // Bridge, lights and water
+    val deckY = 1010f
+    val glowA = (70 * flash.coerceAtMost(1.6f)).toInt().coerceIn(0, 150)
+    p.shader = LinearGradient(
+        0f, 800f, 0f, deckY, rgb(0, 255, 200, 120), rgb(glowA, 255, 200, 120), Shader.TileMode.CLAMP
+    )
+    cv.drawRect(0f, 800f, 900f, deckY, p)
+    p.shader = null
+    p.color = rgb(255, 4, 6, 18)
+    cv.drawRect(0f, deckY + 30f, 900f, 1200f, p)
+
+    p.style = Paint.Style.STROKE
+    p.strokeWidth = 4f
+    p.color = rgb(200, 130, 160, 210)
+    cv.drawLine(0f, deckY, 900f, deckY, p)
+    for (tx in listOf(130f, 450f, 770f)) {
+        p.strokeWidth = 5f
+        p.color = rgb(210, 110, 140, 190)
+        cv.drawLine(tx, deckY, tx, deckY - 120f, p)
+        p.strokeWidth = 1.6f
+        p.color = rgb(150, 120, 160, 220)
+        for (i in 1..9) {
+            val topY = deckY - 112f + i * 7f
+            cv.drawLine(tx, topY, tx - i * 30f, deckY, p)
+            cv.drawLine(tx, topY, tx + i * 30f, deckY, p)
+        }
+        p.style = Paint.Style.FILL
+        p.color = rgb((150 + 100 * sin(t * 4f + tx)).toInt(), 255, 60, 60)
+        cv.drawCircle(tx, deckY - 124f, 4f, p)
+        p.style = Paint.Style.STROKE
+    }
+    p.style = Paint.Style.FILL
+    var x = 4f
+    var li = 0
+    while (x < 900f) {
+        val fl = 0.7f + 0.3f * sin(t * 3f + li)
+        p.color = rgb((190 * fl).toInt(), 255, 205, 130)
+        cv.drawCircle(x, deckY + 3f, 2f, p)
+        // reflection in the water
+        p.strokeWidth = 2f
+        p.style = Paint.Style.STROKE
+        p.color = rgb((70 * fl).toInt(), 255, 205, 130)
+        val ln = 30f + 60f * abs(sin(li * 1.7f))
+        val wob = 3f * sin(t * 2.5f + li)
+        cv.drawLine(x + wob, deckY + 36f, x + wob, deckY + 36f + ln, p)
+        p.style = Paint.Style.FILL
+        x += 12f
+        li++
+    }
+
+    // Fireworks, added on top of each other so overlaps glow
+    p.xfermode = PorterDuffXfermode(PorterDuff.Mode.ADD)
+    for (i in 0 until count) {
+        val age = t - tb[i]
+        if (age < -0.9f) continue
+        if (age < 0f) {
+            // rocket on its way up
+            val u = (age + 0.9f) / 0.9f
+            val y = deckY - 10f + (by[i] - deckY + 10f) * (1f - (1f - u) * (1f - u))
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = 3f
+            p.color = rgb(200, 255, 220, 160)
+            cv.drawLine(bx[i], y, bx[i], y + 45f, p)
+            p.style = Paint.Style.FILL
+            p.color = rgb(255, 255, 255, 230)
+            cv.drawCircle(bx[i], y, 3f, p)
+            continue
+        }
+        val willow = kind[i] == 1
+        val life = if (willow) 3.8f else 2.8f
+        if (age > life) continue
+        val n = if (willow) 300 else 240
+        val pr = Random(sd[i])
+        val k = if (willow) 1.1f else 1.7f
+        val base = if (willow) 210f else 260f
+        val grav = if (willow) 150f else 60f
+        val fade = (1f - age / life).coerceAtLeast(0f)
+        if (age < 0.2f) {
+            p.style = Paint.Style.FILL
+            p.color = rgb((130 * (1f - age / 0.2f)).toInt(), 255, 240, 210)
+            cv.drawCircle(bx[i], by[i], 70f, p)
+        }
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 2.3f
+        for (j in 0 until n) {
+            val th = pr.nextFloat() * TAU
+            val z = pr.nextFloat() * 2f - 1f
+            val rr = sqrt(1f - z * z)
+            val v = base * (0.3f + 0.7f * sqrt(pr.nextFloat()))
+            val hj = pr.nextFloat()
+            val d1 = v * (1f - exp(-k * age)) / k
+            val age2 = (age - 0.09f).coerceAtLeast(0f)
+            val d2 = v * (1f - exp(-k * age2)) / k
+            val x1 = bx[i] + cos(th) * rr * d1
+            val y1 = by[i] + sin(th) * rr * d1 + grav * age * age * 0.5f
+            val x2 = bx[i] + cos(th) * rr * d2
+            val y2 = by[i] + sin(th) * rr * d2 + grav * age2 * age2 * 0.5f
+            val alpha = (255 * fade.pow(1.2f) * (0.65f + 0.35f * sin(age * 28f + j))).toInt()
+            val cr: Int
+            val cg: Int
+            val cb: Int
+            when (kind[i]) {
+                0 -> { cr = 255; cg = (235 - 70 * age / life).toInt(); cb = (210 - 130 * age / life).toInt() }
+                1 -> { cr = 255; cg = 185; cb = 80 }
+                else -> {
+                    val c = android.graphics.Color.HSVToColor(floatArrayOf((hueB[i] + hj * 50f) % 360f, 0.75f, 1f))
+                    cr = android.graphics.Color.red(c); cg = android.graphics.Color.green(c); cb = android.graphics.Color.blue(c)
+                }
+            }
+            p.color = rgb(alpha, cr, cg, cb)
+            cv.drawLine(x2, y2, x1, y1, p)
+        }
+    }
+    p.xfermode = null
+    return bmp
+}
+
+private fun perpBasis(axis: Vec3): Pair<Vec3, Vec3> {
+    val ref = if (abs(axis.y) > 0.9f) Vec3(1f, 0f, 0f) else Vec3(0f, 1f, 0f)
+    val ex = axis.cross(ref).unit()
+    return ex to axis.cross(ex).unit()
+}
+
+private class TreeSeg(val a: Vec3, val b: Vec3, val r: Float, val level: Int)
+private class Blossom(val pos: Vec3, val size: Float, val delay: Float, val pink: Int)
+
+// A glowing tree that grows, turns green wireframe into pink blossom, and sheds petals
+private fun renderSakura(seed: Int, t: Float): Bitmap {
+    val rnd = Random(seed)
+    val bmp = Bitmap.createBitmap(900, 1200, Bitmap.Config.ARGB_8888)
+    val cv = Canvas(bmp)
+    cv.drawColor(android.graphics.Color.rgb(3, 2, 7))
+    val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+
+    val spin = t * 0.35f
+    val cs = cos(spin)
+    val sn = sin(spin)
+    val ct = cos(0.2f)
+    val st = sin(0.2f)
+    fun view(pt: Vec3): Vec3 {
+        val x = pt.x * cs + pt.z * sn
+        val z = -pt.x * sn + pt.z * cs
+        return Vec3(x, pt.y * ct - z * st, pt.y * st + z * ct)
+    }
+    fun persp(z: Float) = 1600f / (1600f - z)
+    fun sx(v: Vec3) = 450f + v.x * persp(v.z)
+    fun sy(v: Vec3) = 900f - v.y * persp(v.z)
+
+    // Build the tree once per frame from the same seed
+    val segs = ArrayList<TreeSeg>()
+    val tips = ArrayList<Vec3>()
+    fun grow(a: Vec3, dir: Vec3, len: Float, r: Float, level: Int) {
+        val b = a + dir * len
+        segs.add(TreeSeg(a, b, r, level))
+        if (level >= 5) {
+            tips.add(b)
+            return
+        }
+        val kids = if (level == 0) 3 else 2 + (if (rnd.nextFloat() < 0.4f) 1 else 0)
+        val (ex, ey) = perpBasis(dir)
+        val turn = rnd.nextFloat() * TAU
+        for (k in 0 until kids) {
+            val phi = turn + k * TAU / kids + rnd.nextFloat() * 0.5f
+            val perp = ex * cos(phi) + ey * sin(phi)
+            val ang = 0.4f + rnd.nextFloat() * 0.55f
+            val nd = (dir * cos(ang) + perp * sin(ang) + Vec3(0f, 0.15f, 0f)).unit()
+            grow(b, nd, len * 0.74f, r * 0.66f, level + 1)
+        }
+    }
+    grow(Vec3(0f, 0f, 0f), Vec3(0.04f, 1f, 0.03f).unit(), 250f, 20f, 0)
+
+    val blossoms = ArrayList<Blossom>()
+    for (tip in tips) {
+        for (j in 0 until 24) {
+            val off = Vec3(rnd.nextFloat() - 0.5f, rnd.nextFloat() - 0.5f, rnd.nextFloat() - 0.5f) * 120f
+            val pink = android.graphics.Color.HSVToColor(
+                floatArrayOf(335f + rnd.nextFloat() * 20f, 0.12f + rnd.nextFloat() * 0.45f, 1f)
+            )
+            blossoms.add(Blossom(tip + off, 5f + rnd.nextFloat() * 5f, rnd.nextFloat(), pink))
+        }
+    }
+    val rocks = (0 until 9).map {
+        val a = rnd.nextFloat() * TAU
+        val d = 90f + rnd.nextFloat() * 90f
+        Triple(Vec3(cos(a) * d, 0f, sin(a) * d), 14f + rnd.nextFloat() * 12f, rnd.nextFloat())
+    }
+
+    // Ground disc and rocks
+    val groundA = ease(1.5f, 4f, t)
+    val m = ease(2.5f, 5.5f, t) // green wireframe -> real tree
+    val ring = (0 until 40).map {
+        val a = it * TAU / 40f
+        view(Vec3(cos(a) * 340f, 0f, sin(a) * 340f))
+    }
+    val ground = Path()
+    ring.forEachIndexed { i, v -> if (i == 0) ground.moveTo(sx(v), sy(v)) else ground.lineTo(sx(v), sy(v)) }
+    ground.close()
+    p.style = Paint.Style.FILL
+    p.color = android.graphics.Color.argb((255 * groundA).toInt(), 20, 11, 15)
+    cv.drawPath(ground, p)
+    p.style = Paint.Style.STROKE
+    p.strokeWidth = 3f
+    p.color = android.graphics.Color.argb((220 * (1f - m) * groundA).toInt(), 90, 255, 150)
+    cv.drawPath(ground, p)
+    p.style = Paint.Style.FILL
+    for ((pos, size, shade) in rocks) {
+        val grow = ease(1.5f, 3f, t)
+        if (grow <= 0f) continue
+        val rv = view(pos)
+        val rs = size * grow * persp(rv.z)
+        p.color = mixColor(android.graphics.Color.rgb(90, 70, 85), android.graphics.Color.rgb(160, 130, 145), shade)
+        val rp = Path()
+        for (i in 0 until 6) {
+            val a = i * TAU / 6f
+            val px = sx(rv) + cos(a) * rs * 1.1f
+            val py = sy(rv) + sin(a) * rs * 0.7f - rs * 0.3f
+            if (i == 0) rp.moveTo(px, py) else rp.lineTo(px, py)
+        }
+        rp.close()
+        cv.drawPath(rp, p)
+    }
+
+    // Branches, growing from the trunk out
+    p.style = Paint.Style.STROKE
+    val greenWire = android.graphics.Color.rgb(110, 255, 160)
+    val bark = android.graphics.Color.rgb(75, 48, 44)
+    for (s in segs) {
+        val f = ((t - 0.5f * s.level) / 0.6f).coerceIn(0f, 1f)
+        if (f <= 0f) continue
+        val e = s.a + (s.b - s.a) * f
+        val va = view(s.a)
+        val ve = view(e)
+        val w = (s.r * persp(va.z) * 0.9f).coerceAtLeast(1.2f)
+        if (m < 1f) {
+            p.strokeWidth = w * 3f
+            p.color = android.graphics.Color.argb((70 * (1f - m)).toInt(), 80, 255, 140)
+            cv.drawLine(sx(va), sy(va), sx(ve), sy(ve), p)
+        }
+        p.strokeWidth = w
+        p.color = mixColor(greenWire, bark, m)
+        cv.drawLine(sx(va), sy(va), sx(ve), sy(ve), p)
+    }
+
+    // Blossoms: green sparks first, then they turn pink
+    p.style = Paint.Style.FILL
+    val views = blossoms.map { view(it.pos) }
+    val order = blossoms.indices.sortedBy { views[it].z }
+    for (i in order) {
+        val b = blossoms[i]
+        val start = 2f + b.delay * 3f
+        val grow = ease(start, start + 1.2f, t)
+        if (grow <= 0f) continue
+        val bloom = ease(start + 1f, start + 3.5f, t)
+        val v = views[i]
+        val r = b.size * (0.35f + 0.65f * bloom) * grow * persp(v.z)
+        val c = mixColor(android.graphics.Color.rgb(140, 255, 190), b.pink, bloom)
+        p.color = android.graphics.Color.argb((45 * (0.4f + bloom)).toInt(), android.graphics.Color.red(c), android.graphics.Color.green(c), android.graphics.Color.blue(c))
+        cv.drawCircle(sx(v), sy(v), r * 2.3f, p)
+        p.color = c
+        cv.drawCircle(sx(v), sy(v), r, p)
+    }
+
+    // Falling petals
+    if (t > 5.5f && tips.isNotEmpty()) {
+        val pr = Random(seed + 5)
+        for (i in 0 until 150) {
+            val tp = tips[pr.nextInt(tips.size)]
+            val sp = 25f + pr.nextFloat() * 25f
+            val off = pr.nextFloat() * 400f
+            val ph = pr.nextFloat() * TAU
+            val h = (tp.y).coerceAtLeast(120f)
+            val fall = ((t - 5.5f) * sp + off) % h
+            val pos = Vec3(tp.x + 35f * sin((t - 5.5f) * 1.3f + ph), tp.y - fall, tp.z + 35f * cos((t - 5.5f) * 1.1f + ph))
+            val v = view(pos)
+            val a = (230 * ease(5.5f, 7f, t)).toInt()
+            p.color = android.graphics.Color.argb(a, 255, 190, 215)
+            cv.drawOval(
+                sx(v) - 5f, sy(v) - 3f * abs(sin(t * 3f + ph)) - 1f,
+                sx(v) + 5f, sy(v) + 3f * abs(sin(t * 3f + ph)) + 1f, p
+            )
+        }
+    }
     return bmp
 }
 
@@ -665,7 +1049,7 @@ private fun loadBitmap(context: android.content.Context, uri: Uri): Bitmap? = tr
 
 // Converts up to 30 seconds of video into an ASCII MP4, keeping the sound
 private suspend fun convertVideo(
-    context: android.content.Context, uri: Uri?, still: Bitmap?, bouquetSeed: Int?, cols: Int,
+    context: android.content.Context, uri: Uri?, still: Bitmap?, bouquetSeed: Int?, scene: Int, cols: Int,
     useColor: Boolean, text: String?, drawIn: Boolean,
     particles: Boolean, zoom: Boolean, onProgress: (Float) -> Unit
 ): File {
@@ -677,16 +1061,16 @@ private suspend fun convertVideo(
     val file = File(context.cacheDir, "ascii_${System.currentTimeMillis()}.mp4")
     try {
         if (uri != null) retriever.setDataSource(context, uri)
-        val durationMs = if (bouquetSeed != null) 12_000L else if (uri == null) 8_000L else
+        val durationMs = if (bouquetSeed != null) sceneDuration(scene) else if (uri == null) 8_000L else
             (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLong() ?: 0L).coerceAtMost(30_000L)
         val frames = (durationMs * fps / 1000).toInt().coerceAtLeast(1)
-        val first = still ?: bouquetSeed?.let { renderBouquet(it, 0f) } ?: retriever.getFrameAtTime(0) ?: error("Cannot read this video")
+        val first = still ?: bouquetSeed?.let { renderScene(scene, it, 0f) } ?: retriever.getFrameAtTime(0) ?: error("Cannot read this video")
 
         val rows = rowsFor(first.width, first.height, cols)
         val fullW = cols * CHAR_W
         val fullH = rows * CHAR_H
-        val scale = minOf(720f / fullW, 1280f / fullH)
+        val scale = minOf(1080f / fullW, 1920f / fullH)
         val w = ((fullW * scale).toInt() / 16 * 16).coerceAtLeast(16)
         val h = ((fullH * scale).toInt() / 16 * 16).coerceAtLeast(16)
 
@@ -734,7 +1118,7 @@ private suspend fun convertVideo(
                     if (next == frames) {
                         encoder.queueInputBuffer(input, 0, 0, timeUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                     } else {
-                        val src = still ?: bouquetSeed?.let { renderBouquet(it, timeUs / 1_000_000f) }
+                        val src = still ?: bouquetSeed?.let { renderScene(scene, it, timeUs / 1_000_000f) }
                             ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST) ?: first
                         val assemble = if (particles) next / minOf(3f * fps, frames / 2f) else 1f
                         // Zoom in to 2x and back out over the whole clip
